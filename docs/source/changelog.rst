@@ -13,6 +13,11 @@ Added
   ``-D435-Push``). The S1 task drives the right arm from the robot's own head camera
   and reuses the astribot tabletop scene as shipped, adopting its actuators through
   ``XmlActuatorCfg`` rather than restating gains.
+- ``Mjlab-CapToOrganizer-So101-Twin``: a state teacher that puts the cap, closed side
+  up, into one of the 12 compartments of the agent_101 twin's clear organizer, drawn
+  per episode and observed as privileged state. It keeps ``Mjlab-CapToMug-So101-Twin``'s
+  physics, action, sensors, stages and PPO, and its observation has the same size and
+  order. ``check_twin.py static`` also compares the organizer entity with the twin's.
 
 Changed
 ^^^^^^^

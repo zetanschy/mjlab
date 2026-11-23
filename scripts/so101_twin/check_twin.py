@@ -369,6 +369,19 @@ def cmd_static(_a) -> int:
       ]
     )
 
+  # the organizer (cap-to-organizer): the twin's 'organizer' layout vs the entity
+  sco, epo = t.layouts.scene_with_layout(
+    sc, t.layouts.organizer(sc, np.random.default_rng(0))
+  )
+  ro = t.model.build(sco, epo, t.ServoModel.from_scene(sco), T.physics()).model
+  mo = Scene(T.scene_cfg(organizer=True), device="cpu").compile()
+  og = [
+    ro.geom(i).name for i in range(ro.ngeom) if ro.geom(i).name.startswith("organizer_")
+  ]
+
+  def org_body(mm, p):
+    return np.r_[mm.body(p + "organizer").mass, mm.body(p + "organizer").inertia]
+
   fm = [m.geom(i).name for i in range(m.ngeom) if "finger_" in m.geom(i).name]
   fr = [r.geom(i).name for i in range(r.ngeom) if "finger_" in r.geom(i).name]
   rows = [
@@ -386,6 +399,15 @@ def cmd_static(_a) -> int:
       "cap collision",
       geoms(m, ["cap0/cap0_collision"]) - geoms(r, ["cap_A_collision"]),
     ),
+    (
+      f"organizer geoms ({len(og)}: friction, solref, solimp, condim, size, pos)",
+      np.c_[
+        geoms(mo, ["organizer/" + n for n in og]),
+        [mo.geom("organizer/" + n).pos for n in og],
+      ]
+      - np.c_[geoms(ro, og), [ro.geom(n).pos for n in og]],
+    ),
+    ("organizer mass and inertia", org_body(mo, "organizer/") - org_body(ro, "")),
     (
       "table",
       np.r_[

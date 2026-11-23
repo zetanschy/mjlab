@@ -304,6 +304,47 @@ def mug_spec(
   return spec
 
 
+def organizer_spec(substeps: int = TWIN_SUBSTEPS, pos=(0.0, 0.0, 0.0)) -> mujoco.MjSpec:
+  """The clear 4x3 compartment organizer as the twin builds it (_add_objects, layout
+  'organizer'): its boxes (model.organizer_boxes), mass by volume share, the twin's
+  'organizer' contact. Body frame: model.ORGANIZER's (bottom centre, +y its front)."""
+  t = twin()
+  mdl, phys, pert = t.model, physics(substeps), t.model.Perturbation()
+  spec = mujoco.MjSpec()
+  spec.modelname = "organizer"
+  b = spec.worldbody.add_body(name="organizer", pos=list(pos))
+  b.add_freejoint(name="organizer_free")
+  boxes = mdl.organizer_boxes()
+  vol = sum(8 * np.prod(h) for _, h, *_ in boxes)
+  for name, h, p, q, col in boxes:
+    g = b.add_geom(
+      name=f"organizer_{name}",
+      type=mujoco.mjtGeom.mjGEOM_BOX,
+      size=list(h),
+      pos=list(p),
+      quat=list(q),
+      group=COLLISION_GROUP,
+      contype=1,
+      conaffinity=1,
+      mass=mdl.ORGANIZER["mass"] * 8 * np.prod(h) / vol,
+      rgba=mdl.COLORS[col],
+    )
+    mdl._contact(g, phys, "organizer", pert)
+    b.add_geom(
+      name=f"organizer_{name}_visual",
+      type=mujoco.mjtGeom.mjGEOM_BOX,
+      size=list(h),
+      pos=list(p),
+      quat=list(q),
+      group=VISUAL_GROUP,
+      contype=0,
+      conaffinity=0,
+      mass=0,
+      rgba=mdl.COLORS[col],
+    )
+  return spec
+
+
 def headlight(spec: mujoco.MjSpec) -> None:
   """Scene-level visual globals the twin sets on its own spec (lost in attach)."""
   spec.visual.headlight.diffuse = np.full(3, 0.25)
@@ -321,8 +362,10 @@ def scene_cfg(
   ds: str | None = None,
   look: bool = True,
   joint_pos: dict[str, float] | None = None,
+  organizer: bool = False,
 ):
-  """An mjlab SceneCfg of the twin: robot (XML actuators), `n_caps` caps, the mug.
+  """An mjlab SceneCfg of the twin: robot (XML actuators), `n_caps` caps, the mug (or,
+  with `organizer`, the compartment organizer in its place).
   joint_pos: the robot's default joint pose (entity reset), e.g. the rest pose."""
   t = twin()
   joints = tuple(t.units.URDF_JOINTS)
@@ -335,11 +378,14 @@ def scene_cfg(
   if joint_pos is not None:
     robot.init_state = EntityCfg.InitialStateCfg(joint_pos=dict(joint_pos))
   z = float(t.model.table_top(scene(ds), *PARK_XY))
+  park = (PARK_XY[0], PARK_XY[1], z)
   entities = {
     "robot": robot,
-    "mug": EntityCfg(
-      spec_fn=functools.partial(mug_spec, substeps, ds, (PARK_XY[0], PARK_XY[1], z)),
-      init_state=EntityCfg.InitialStateCfg(pos=(PARK_XY[0], PARK_XY[1], z)),
+    "organizer" if organizer else "mug": EntityCfg(
+      spec_fn=functools.partial(organizer_spec, substeps, park)
+      if organizer
+      else functools.partial(mug_spec, substeps, ds, park),
+      init_state=EntityCfg.InitialStateCfg(pos=park),
     ),
   }
   for i in range(n_caps):

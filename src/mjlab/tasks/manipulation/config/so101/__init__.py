@@ -84,3 +84,16 @@ if (_twin_root := _twin.AGENT101 / "sim" / "real2sim").is_dir():
     rl_cfg=so101_cap_to_mug_ppo_runner_cfg(),
     runner_cls=ManipulationOnPolicyRunner,
   )
+
+  from .cap_to_organizer_cfgs import (
+    so101_cap_to_organizer_env_cfg,
+    so101_cap_to_organizer_ppo_runner_cfg,
+  )
+
+  register_mjlab_task(
+    task_id="Mjlab-CapToOrganizer-So101-Twin",
+    env_cfg=so101_cap_to_organizer_env_cfg(),
+    play_env_cfg=so101_cap_to_organizer_env_cfg(play=True),
+    rl_cfg=so101_cap_to_organizer_ppo_runner_cfg(),
+    runner_cls=ManipulationOnPolicyRunner,
+  )
