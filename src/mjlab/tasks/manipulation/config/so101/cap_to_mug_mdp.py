@@ -97,9 +97,9 @@ class IntegratedJointPositionActionCfg(BaseActionCfg):
   zero action leaves no restoring torque and the arm sags under gravity: "stay still"
   cannot be said. Integrating the TARGET is what a teleop leader or a policy sends the
   real servos: an absolute goal every 30 Hz frame, held until the next one. A zero
-  action holds it. Reset puts the target at the entity's default joint pose (the twin's
-  rest pose), where the reset event also puts the arm. `target_limits` narrows the
-  clamp for named joints (rad), within their joint limits.
+  action holds it. Reset puts the target at `start`: the entity's default joint pose (the
+  twin's rest pose), or what a reset event that puts the arm elsewhere wrote there.
+  `target_limits` narrows the clamp for named joints (rad), within their joint limits.
 
   THE SERVO'S GOAL PATH, as real2sim.live's OnlineGoals applies it to every command
   (and check_twin's GoalStream to every replayed one): a target takes effect
@@ -131,7 +131,8 @@ class IntegratedJointPositionAction(BaseAction):
   def __init__(self, cfg: IntegratedJointPositionActionCfg, env: ManagerBasedRlEnv):
     super().__init__(cfg=cfg, env=env)
     ids = self._target_ids
-    self._target = self._entity.data.default_joint_pos[:, ids].clone()
+    self.start = self._entity.data.default_joint_pos[:, ids].clone()
+    self._target = self.start.clone()
     limits = self._entity.data.joint_pos_limits[:, ids].clone()
     for name, (lo, hi) in cfg.target_limits.items():
       i = self._target_names.index(name)
@@ -172,9 +173,8 @@ class IntegratedJointPositionAction(BaseAction):
     super().reset(env_ids)
     if env_ids is None:
       env_ids = slice(None)
-    ids = self._target_ids
-    self._target[env_ids] = self._entity.data.default_joint_pos[env_ids][:, ids]
-    # until the first command acts, the servo holds the rest pose (OnlineGoals' q0)
+    self._target[env_ids] = self.start[env_ids]
+    # until the first command acts, the servo holds the start pose (OnlineGoals' q0)
     self._sent[env_ids] = self._target[env_ids][:, None]
     self._goal[env_ids] = self._target[env_ids]
     lo, hi = self._dead_range

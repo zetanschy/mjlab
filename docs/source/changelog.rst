@@ -22,6 +22,11 @@ Added
   the cap's and the mug's surfaces as points in the gripper frame, through a PointNet
   (``mjlab.rl.pointnet``), instead of their poses. ``collect.py --task`` collects from
   either teacher, and ``student.py --clip-labels`` learns the step an action executes.
+- Start states for the cap-to-mug task (``cap_to_mug_resets.py``), OmniReset's four families:
+  the cap over the mug, held in the air, at the gripper, or anywhere. They come from the
+  twin's geometry, with no policy or demonstration, and are kept if they stay put for 1 s.
+  ``scripts/so101_twin/make_starts.py`` saves a bank of them and a picture; no task uses it
+  yet. ``IntegratedJointPositionAction`` can now start from any pose's servo targets.
 
 Changed
 ^^^^^^^
