@@ -7,7 +7,8 @@
 (env -u PYTHONPATH first where ROS is sourced.)
 
 static      the mjlab scene (twin.scene_cfg) against the twin's own build(): joints,
-            actuators, arm masses/inertias, finger pieces, cap, mug, table, cameras.
+            actuators, arm masses/inertias, finger pieces, cap, mug (the red party cup),
+            table, cameras.
 replay      the twin's 6 recorded grasps (scene episodes 0-2), open loop, in the twin's
             "action" mode: every servo gets the recorded action through the twin's
             GoalStream (firmware clamp, identified dead time and slew limit), objects
@@ -387,8 +388,20 @@ def cmd_static(_a) -> int:
     ro.geom(i).name for i in range(ro.ngeom) if ro.geom(i).name.startswith("organizer_")
   ]
 
-  def org_body(mm, p):
-    return np.r_[mm.body(p + "organizer").mass, mm.body(p + "organizer").inertia]
+  # the mug: the party cup of the twin's drawn layouts vs the entity
+  scm, epm = t.layouts.scene_with_layout(
+    sc, t.layouts.random(sc, np.random.default_rng(0), 1)
+  )
+  rm = t.model.build(scm, epm, t.ServoModel.from_scene(scm), T.physics()).model
+  mg = [
+    rm.geom(i).name
+    for i in range(rm.ngeom)
+    if rm.geom(i).name.startswith("mug_") and rm.geom(i).contype[0]
+  ]
+
+  def body(mm, name):
+    b = mm.body(name)
+    return np.r_[b.mass, b.inertia, b.ipos]
 
   fm = [m.geom(i).name for i in range(m.ngeom) if "finger_" in m.geom(i).name]
   fr = [r.geom(i).name for i in range(r.ngeom) if "finger_" in r.geom(i).name]
@@ -415,7 +428,19 @@ def cmd_static(_a) -> int:
       ]
       - np.c_[geoms(ro, og), [ro.geom(n).pos for n in og]],
     ),
-    ("organizer mass and inertia", org_body(mo, "organizer/") - org_body(ro, "")),
+    (
+      "organizer mass and inertia",
+      body(mo, "organizer/organizer") - body(ro, "organizer"),
+    ),
+    (
+      f"mug geoms ({len(mg)}: friction, solref, solimp, condim, size, pos, quat)",
+      np.c_[
+        geoms(m, ["mug/" + n for n in mg]),
+        [np.r_[m.geom("mug/" + n).pos, m.geom("mug/" + n).quat] for n in mg],
+      ]
+      - np.c_[geoms(rm, mg), [np.r_[rm.geom(n).pos, rm.geom(n).quat] for n in mg]],
+    ),
+    ("mug mass and inertia", body(m, "mug/mug") - body(rm, "mug")),
     (
       "table",
       np.r_[
@@ -442,6 +467,7 @@ def cmd_static(_a) -> int:
 def cmd_replay(a) -> int:
   from real2sim.mujoco import replay as twin_replay
 
+  T.RECORDED_MUG = True  # the episodes were recorded with it
   t, sc = T.twin(), T.scene()
   servo = t.ServoModel.from_scene(sc)
   results = {}

@@ -26,7 +26,9 @@ ENTITIES
          low-res RL the REAL image is undistorted instead (cv2.undistort with the same
          K and dist) and both sides see the same ideal pinhole.
   cap    a free body: primitive cylinder collision, hollow-cap visual mesh and inertia.
-  mug    a free body: floor cylinder + wall boxes + handle capsules, mesh visuals.
+  mug    a free body: floor cylinder + wall boxes, mesh visuals. Since 2026-12-30 it is the
+         red party cup (real2sim.red_cup), as in the live twin's drawn layouts; it keeps
+         the name. RECORDED_MUG brings back the old mug, with its handle capsules.
 
 The arm keeps the twin's frame: base at the origin, forward along -y (mjlab's so101
 yaws it +90 deg instead). Layouts, cameras and the table are all in this frame.
@@ -96,6 +98,7 @@ def twin() -> SimpleNamespace:
     scene_mod=mod("real2sim.scene"),
     to_mujoco=mod("real2sim.camera").to_mujoco,
     layouts=mod("real2sim.live.layouts"),
+    red_cup=mod("real2sim.red_cup"),
     dr=mod("real2sim.live.dr"),
     model=mod("real2sim.mujoco.model"),
     ServoModel=servo.ServoModel,
@@ -131,6 +134,16 @@ def dry_friction(ds: str | None = None) -> tuple[list[float], list[float]]:
 # {"fingers": "hull"} or {"flex": False}. Empty = the twin as is. Set it before
 # building any entity.
 PHYSICS_OVERRIDES: dict = {}
+
+
+# check_twin.py replay only: the mug the recorded episodes were made with, not the party
+# cup of the task. Set it before building any entity.
+RECORDED_MUG = False
+
+
+def mug_dims(ds: str | None = None) -> dict:
+  """The task's mug: the red party cup (unless RECORDED_MUG)."""
+  return scene(ds).mug_dims() if RECORDED_MUG else twin().red_cup.dims()
 
 
 def physics(substeps: int = TWIN_SUBSTEPS):
@@ -281,25 +294,23 @@ def cap_spec(
 def mug_spec(
   substeps: int = TWIN_SUBSTEPS, ds: str | None = None, pos=(0.0, 0.0, 0.0)
 ) -> mujoco.MjSpec:
-  """The mug as the twin builds it: floor + wall boxes + handle capsules, mesh visuals,
+  """The mug as the twin builds it: floor + wall boxes (+ handle capsules), mesh visuals,
   inertia of the mesh. Body frame: z up, the floor's underside at z = 0."""
   t = twin()
   mdl, phys, pert = t.model, physics(substeps), t.model.Perturbation()
-  d = scene(ds).mug_dims()
+  d = mug_dims(ds)
   spec = mujoco.MjSpec()
   spec.modelname = "mug"
-  parts = t.objects.mug_parts(d)
-  for k in ("body", "handle"):
-    mdl._add_mesh(spec, f"mug_{k}_visual", parts[k].vertices, parts[k].faces)
-  liner = mdl._mug_liner(d)
-  mdl._add_mesh(spec, "mug_liner_visual", liner.vertices, liner.faces)
+  visuals = mdl.mug_visuals(d)
+  for k, mesh, _ in visuals:
+    mdl._add_mesh(spec, f"mug_{k}_visual", mesh.vertices, mesh.faces)
   com, inertia = mdl._mass_props(t.objects.mug_mesh(d), d["mass"])
   b = spec.worldbody.add_body(name="mug", pos=list(pos))
   b.add_freejoint(name="mug_free")
   mdl._set_inertial(b, d["mass"], com, inertia)
   for g in mdl._mug_collision(b, d, phys.mug_walls):
     mdl._contact(g, phys, "mug", pert)
-  for k, col in (("body", "mug"), ("handle", "mug"), ("liner", "steel")):
+  for k, _, rgba in visuals:
     b.add_geom(
       name=f"mug_{k}_vis",
       type=mujoco.mjtGeom.mjGEOM_MESH,
@@ -308,7 +319,7 @@ def mug_spec(
       contype=0,
       conaffinity=0,
       mass=0,
-      rgba=mdl.COLORS[col],
+      rgba=rgba,
     )
   return spec
 

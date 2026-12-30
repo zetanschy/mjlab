@@ -11,7 +11,7 @@ ActionCfg), clipped to MAX_ARM_SPEED on the arm (the identified servo slews at 5
 rad/s) and 0.2 rad per frame on the jaw.
 
 Rewards, in stages: reach the cap, close the jaw there, both fingers on it, lift it
-over the 12 cm rim, carry it over the mug's axis, lower it in, have it inside (the
+over the rim, carry it over the mug's axis, lower it in, have it inside (the
 twin's cap_in_mug), let go, get clear of the mug, then return to the rest pose and stay
 still. Penalties: action rate, pushing an arm target into a clamp, joint limits,
 pushing the mug, ending in a crash (ramped in once the task is learned). Episodes end

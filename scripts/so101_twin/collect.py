@@ -114,7 +114,7 @@ class TwinRenderer:
     self.key = m.light("robot/key").id
     self.mat = m.material("robot/look_table").id
     self.cap = m.geom("cap0/cap0_vis").id
-    self.mug = [m.geom(f"mug/{g}").id for g in ("mug_body_vis", "mug_handle_vis")]
+    self.mug = [m.geom("mug/mug_body_vis").id]  # the red outside
     printed = np.array(twin.twin().model.COLORS["printed"][:3])
     self.arm = [
       i

@@ -46,7 +46,8 @@ FLIP_X = (0.0, 1.0, 0.0, 0.0)  # an open-side-up cap: the twin's _FLIP_X (object
 def constants() -> dict:
   """The twin's numbers, in SI units and URDF radians (CPU floats / numpy)."""
   t, sc = twin.twin(), twin.scene()
-  cap, mug = sc.cap_dims(), sc.mug_dims()
+  cap, mug = sc.cap_dims(), twin.mug_dims()
+  mug_r0, mug_slope = t.objects.mug_cavity(mug)
   rest = sc.units().to_urdf(np.asarray(t.layouts.rest_state(sc))[None])[0]
   kin = importlib.import_module("real2sim.kinematics")
   tilt = sc["table"].get("tilt") or (0.0, 0.0)
@@ -54,8 +55,11 @@ def constants() -> dict:
   return {
     "cap_h": float(cap["height"]),
     "cap_d": float(cap["diameter"]),
-    "mug_ri": float(mug["outer_diameter"] / 2 - mug["wall"]),
-    "mug_ro": float(mug["outer_diameter"] / 2),
+    "mug_ri": float(mug["outer_diameter"] / 2 - mug["wall"]),  # of the opening
+    "mug_r0": float(mug_r0),  # the cavity's radius is mug_r0 + mug_slope * z
+    "mug_slope": float(mug_slope),
+    "mug_ro": float(mug.get("cup", {}).get("lip_diameter", mug["outer_diameter"]) / 2),
+    "mug_handle": "handle" in mug,
     "mug_floor": float(mug["floor"]),
     "mug_h": float(mug["height"]),
     "table_z": float(sc.table_z()),
@@ -239,7 +243,7 @@ def cap_in_mug(env: ManagerBasedRlEnv, margin: float = 0.0) -> torch.Tensor:
   local = cap_in_mug_local(env)
   r = torch.linalg.norm(local[:, :2], dim=-1)
   return (
-    (r < c["mug_ri"] - margin)
+    (r < c["mug_r0"] + c["mug_slope"] * local[:, 2] - margin)
     & (local[:, 2] >= c["mug_floor"] - 1e-4)
     & (local[:, 2] <= c["mug_h"])
   )
@@ -435,8 +439,11 @@ def obs_cap_up(env: ManagerBasedRlEnv) -> torch.Tensor:
 
 
 def obs_handle(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """The mug's yaw as (cos, sin): where its handle is."""
+  """The mug's yaw as (cos, sin): where its handle is. The party cup has none and looks
+  the same from every side, so there it is always (1, 0)."""
   q = env.scene[MUG].data.root_link_quat_w
+  if not constants()["mug_handle"]:
+    return torch.tensor([1.0, 0.0], device=q.device).expand(len(q), 2)
   yaw = 2 * torch.atan2(q[:, 3], q[:, 0])
   return torch.stack([torch.cos(yaw), torch.sin(yaw)], dim=-1)
 
