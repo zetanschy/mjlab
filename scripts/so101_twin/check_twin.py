@@ -150,6 +150,9 @@ class CpuStepper:
     d.time = 0.0
     mujoco.mj_forward(self.m, d)
 
+  def set_friction(self, servo) -> None:
+    self.m.dof_frictionloss[self.i.dadr] = servo.friction(self.d.qfrc_bias[self.i.dadr])
+
   def step(self, ctrl) -> None:
     self.d.ctrl[self.i.act] = ctrl
     mujoco.mj_step(self.m, self.d)
@@ -197,6 +200,10 @@ class GpuStepper(CpuStepper):
       qp[0, i.flex[0]], qv[0, i.flex[1]] = 0.0, 0.0
     self.sim.forward()
 
+  def set_friction(self, servo) -> None:
+    load = self.sim.data.qfrc_bias[0, self.i.dadr].double().cpu().numpy()
+    self.sim.model.dof_frictionloss[0, self.i.dadr] = self._t(servo.friction(load))
+
   def step(self, ctrl) -> None:
     self.sim.data.ctrl[0, self.i.act] = self._t(ctrl)
     self.sim.step()
@@ -233,6 +240,7 @@ def replay(st: CpuStepper, e: dict, substeps: int, dt: float, mug=None) -> dict:
       break
     if k == n - 1:
       break
+    st.set_friction(servo)
     for s in range(substeps):
       st.step(stream.at((k + s / substeps) / fps))
   return {

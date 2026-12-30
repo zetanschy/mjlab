@@ -28,6 +28,7 @@ import torch
 
 from mjlab.asset_zoo.robots.so_arm101 import twin
 from mjlab.envs.mdp.actions.actions import BaseAction, BaseActionCfg
+from mjlab.managers.event_manager import requires_model_fields
 from mjlab.utils.lab_api.math import quat_apply, quat_inv
 
 if TYPE_CHECKING:
@@ -99,7 +100,7 @@ class IntegratedJointPositionActionCfg(BaseActionCfg):
   THE SERVO'S GOAL PATH, as real2sim.live's OnlineGoals applies it to every command
   (and check_twin's GoalStream to every replayed one): a target takes effect
   `dead_time_frames` after it was sent, drawn per episode uniform in that range (the
-  identified servo: 1.0 frame, 33 ms), and the firmware slews toward it at
+  identified servo: twin.servo_goal_path), and the firmware slews toward it at
   `max_velocity` rad/s. (0, 0) and None send the target to the actuators at once.
   """
 
@@ -174,6 +175,28 @@ class IntegratedJointPositionAction(BaseAction):
     self._goal[env_ids] = self._target[env_ids]
     lo, hi = self._dead_range
     self._dead[env_ids] = lo + (hi - lo) * torch.rand_like(self._dead[env_ids])
+
+
+# --- the servos' friction ----------------------------------------------------------
+
+
+@requires_model_fields("dof_frictionloss")
+def servo_friction(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  base: list[float],
+  per_load: list[float],
+) -> None:
+  """Every frame: friction = base + per_load |gravity torque|, as the twin's engines set it
+  (servo.py ServoModel.friction). Mode "step", so an env's first frame still has the
+  friction of where the last episode ended."""
+  robot: Entity = env.scene[ROBOT]
+  names = list(twin.twin().units.URDF_JOINTS)
+  dofs = robot.indexing.joint_v_adr[robot.find_joints(names, preserve_order=True)[0]]
+  load = env.sim.data.qfrc_bias[:, dofs].abs()
+  env.sim.model.dof_frictionloss[:, dofs] = load.new_tensor(base) + (
+    load * load.new_tensor(per_load)
+  )
 
 
 # --- state helpers -------------------------------------------------------------------

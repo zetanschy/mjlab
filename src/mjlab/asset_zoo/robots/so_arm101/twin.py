@@ -4,7 +4,8 @@ The twin (agent_101/sim/real2sim) is the MuJoCo model the imitation-learning pol
 were collected and benchmarked in. mjlab's own so101 asset predates it, and differs
 where a cap grasp is decided:
   - servo: the identified kp, kd, damping, armature, frictionloss, effort per joint
-    (servo.json), not kp 17.8 / kv 2.0;
+    (servo.json), not kp 17.8 / kv 2.0. Its friction grows with the load, which an MjSpec
+    cannot say: the task's `servo_friction` event sets it every frame (dry_friction);
   - fingers: the CoACD pieces. mjlab's single finger hulls let the jaw close past a
     2.5 g cap (sim/real2sim/mujoco/README.md);
   - joint ranges: the firmware range + 5 deg, Jaw down to its real shut stop (-11.5 deg);
@@ -116,6 +117,14 @@ def servo_goal_path(ds: str | None = None) -> tuple[float, float]:
   MjSpec, so the entities alone do not carry it; the action term does."""
   s = twin().ServoModel.from_scene(scene(ds))
   return s.dead_time * 30.0, float(s.max_velocity)
+
+
+def dry_friction(ds: str | None = None) -> tuple[list[float], list[float]]:
+  """(N.m, N.m per N.m of gravity torque) per URDF joint: servo.py's friction law."""
+  t = twin()
+  js = t.ServoModel.from_scene(scene(ds)).joints
+  names = t.units.URDF_JOINTS
+  return [js[n].frictionloss for n in names], [js[n].load_friction for n in names]
 
 
 # Experiments only (scripts/so101_twin): Physics fields to vary from the twin's, e.g.

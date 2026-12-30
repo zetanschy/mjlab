@@ -110,7 +110,7 @@ def so101_cap_to_mug_env_cfg(
     "critic": ObservationGroupCfg(_state_terms(noise=False), enable_corruption=False),
   }
   # The servo's dead time and slew (twin.servo_goal_path): play (eval_teacher, collect)
-  # runs the identified 1.0 frame the live twin runs; training draws the live twin's
+  # runs the identified one, as the live twin does; training draws the live twin's
   # DR range per episode (live/dr.py), which also covers the real loop's extra latency.
   dead, slew = twin.servo_goal_path()
   dead_range = (
@@ -127,8 +127,14 @@ def so101_cap_to_mug_env_cfg(
       max_velocity=slew,
     )
   }
+  dry, dry_per_load = twin.dry_friction()
   events = {
-    # First: it logs the ending episodes' success, and reset_arm would already have put
+    "servo_friction": EventTermCfg(
+      func=c2m.servo_friction,
+      mode="step",
+      params={"base": dry, "per_load": dry_per_load},
+    ),
+    # First of the resets: it logs the ending episodes' success, and reset_arm would already have put
     # the arm back at rest, making cap_in_mug_and_home read the same as cap_in_mug.
     "reset_layout": EventTermCfg(
       func=c2m.reset_layout,
