@@ -323,8 +323,8 @@ def so101_cap_to_mug_sgs_env_cfg(
   home is not learned: a script is to do it. play starts at rest on the task's own layouts."""
   cfg = so101_cap_to_mug_points_env_cfg(play=play, num_envs=num_envs, **kwargs)
   # Random play averages at most 6 contacts per env (a shared pool) and peaked at 634 rows in
-  # one env. Half the memory of twin.RL_NCONMAX and RL_NJMAX, so twice the envs fit.
-  cfg.sim.nconmax, cfg.sim.njmax = 48, 1000
+  # one env, a policy in training at 1062. Less memory than twin.RL_NCONMAX and RL_NJMAX.
+  cfg.sim.nconmax, cfg.sim.njmax = 48, 1100
   if not play:
     # At most 2.4 per env with every gripper holding a cap. A third of the GPU memory that
     # 48 of them take, but too few for a single env.
@@ -332,6 +332,11 @@ def so101_cap_to_mug_sgs_env_cfg(
   action = cfg.actions["joint_pos"]
   assert isinstance(action, c2m.IntegratedJointPositionActionCfg)
   action.frames = 3
+  # An action of 1 turns a joint 0.05 rad in a decision, about 1 cm at the fingers (SGS: 2),
+  # and 2 is the speed limit, on the arm and the jaw. ACTION_SCALE's limit is 0.67: noise of
+  # 1 ran half the joints at full speed, too rough to close on a cap, and past the limit
+  # nothing kept the noise from growing (to 5).
+  action.scale = {**ACTION_SCALE, **dict.fromkeys(ARM, 0.05 / action.frames)}
   cfg.decimation *= action.frames
   cfg.episode_length_s = 10.0
   if not play:
@@ -379,8 +384,9 @@ def so101_cap_to_mug_sgs_env_cfg(
 
 def so101_cap_to_mug_sgs_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
   """SGS's PPO (UWLab nist/agents/rsl_rl_ppo_cfg.py): its network, rates and exploration
-  noise that depends on the state, over the PointNet above. The noise range is the fast
-  port's, and so are many envs with short rollouts: 16384 x 8 is SGS's 131K steps."""
+  noise that depends on the state, over the PointNet above. The fast port's: many envs with
+  short rollouts (16384 x 8 is SGS's 131K steps) and noise of at least 0.1. At most 2, the
+  action's speed limit: more is only more full-speed moves."""
   cfg = so101_cap_to_mug_points_ppo_runner_cfg()
   for net in (cfg.actor, cfg.critic):
     net.hidden_dims = (512, 256, 128, 64)
@@ -388,7 +394,7 @@ def so101_cap_to_mug_sgs_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
     "class_name": "HeteroscedasticGaussianDistribution",
     "init_std": 1.0,
     "std_type": "log",
-    "std_range": (0.1, 10.0),
+    "std_range": (0.1, 2.0),
   }
   cfg.algorithm = replace(cfg.algorithm, entropy_coef=6e-3, learning_rate=1e-4)
   cfg.num_steps_per_env = 8

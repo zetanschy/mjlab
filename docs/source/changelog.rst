@@ -22,16 +22,18 @@ Added
   the cap's and the mug's surfaces as points in the gripper frame, through a PointNet
   (``mjlab.rl.pointnet``), instead of their poses. ``collect.py --task`` collects from
   either teacher, and ``student.py --clip-labels`` learns the step an action executes.
-- Start states for the cap-to-mug task (``cap_to_mug_resets.py``), OmniReset's four families:
-  the cap over the mug, held in the air, at the gripper, or anywhere. They come from the
-  twin's geometry, with no policy or demonstration, and are kept if they stay put for 1 s.
+- Start states for the cap-to-mug task (``cap_to_mug_resets.py``), OmniReset's four families
+  (the cap over the mug, held in the air, at the gripper, or anywhere) and moments of a
+  script that does the task with mjlab's differential IK, as the fast port's. No policy and
+  no person's demonstration. They are kept if they stay put for 1 s.
   ``scripts/so101_twin/make_starts.py`` saves a bank of them and a picture.
   ``IntegratedJointPositionAction`` can now start from any pose's servo targets.
 - ``Mjlab-CapToMug-So101-Twin-Sgs``: the cap-to-mug task trained as SGS does. One success
   reward, episodes that start from that bank, more often from the states that succeed about
   half the time, and decisions at 10 Hz, each sent to the servos as three 30 Hz targets
-  (``IntegratedJointPositionActionCfg.frames``). ``-Sgs-Fast`` is the same task at 1/600 s
-  physics steps instead of 1/900, 1.4x as fast, for the first stage of a run.
+  (``IntegratedJointPositionActionCfg.frames``); an action of 1 is 0.05 rad per decision.
+  ``-Sgs-Fast`` is the same task at 1/600 s physics steps instead of 1/900, 1.4x as fast,
+  for the first stage of a run.
 - ``SimulationCfg.nccdmax``: how many convex collisions to reserve GPU memory for, apart from
   ``nconmax``. With 8 instead of 48, 16384 envs of ``Mjlab-CapToMug-So101-Twin-Sgs`` take
   6.5 GB, and that is now its default.

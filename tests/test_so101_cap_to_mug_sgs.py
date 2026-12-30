@@ -61,6 +61,7 @@ def test_three_30_hz_steps_are_one_10_hz_step() -> None:
   for task in (cfgs.so101_cap_to_mug_env_cfg, cfgs.so101_cap_to_mug_sgs_env_cfg):
     cfg = task(play=True, num_envs=N)
     cfg.rewards, cfg.terminations, cfg.curriculum = {}, {}, {}
+    cfg.actions["joint_pos"].scale = cfgs.ACTION_SCALE  # each task has its own unit
     envs.append(make_env(cfg))
   fast, slow = envs
   states, _ = resets.propose_held(fast)

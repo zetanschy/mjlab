@@ -1,12 +1,15 @@
 """Start states for the cap-to-mug task: moments all along it, not only from rest.
 
 OmniReset (arXiv 2603.15789) replaces reward shaping by where episodes start: its four
-families, built here from the twin's geometry alone, with no policy and no demonstration:
+families, built here from the twin's geometry alone, and the fast port's fifth, moments of a
+script that does the task (metamorphysics/mmp_sgs_uwlab, src/bridge.cu). No policy, no
+person's demonstration, and no action of the script is ever shown to the learner:
 
   goal      the cap in the gripper, over the mug: 2 cm below the rim to 3 cm above it
   held      the cap in the gripper, just off the table to 25 cm up
   near      the cap on the table, the gripper around it, closed on it or open
   anywhere  a layout as the task draws it, the arm anywhere or at rest
+  scripted  the script's runs that succeed: over the cap, down, close, carry, let go
 
 A state is proposed (PROPOSE), held still for SETTLE frames, and kept if it stays put
 (check: omnireset/mdp/terminations.py check_reset_state_success, on MuJoCo's contacts).
@@ -32,6 +35,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from mjlab.asset_zoo.robots.so_arm101 import twin
+from mjlab.envs.mdp.actions import DifferentialIKActionCfg
 from mjlab.tasks.manipulation.config.so101 import cap_to_mug_mdp as m
 from mjlab.utils.lab_api.math import quat_apply, quat_from_angle_axis, quat_mul
 
@@ -45,7 +49,13 @@ STATE_DIM = sum(FIELDS.values())
 SETTLE = 30  # frames (1 s) a proposal must survive
 
 # How far the cap may move while a proposal settles (m): OmniReset's limits.
-CAP_MOVES = {"goal": 0.025, "held": 0.05, "near": 0.01, "anywhere": 0.01}
+CAP_MOVES = {
+  "goal": 0.025,
+  "held": 0.05,
+  "near": 0.01,
+  "anywhere": 0.01,
+  "scripted": 0.05,
+}
 MUG_MOVES = 0.005
 GRASP_TIP_Z = -0.1038  # the fingertips in the gripper frame (real2sim/kinematics.py)
 # The deepest contact allowed between two things (m), None = they may not touch.
@@ -351,14 +361,19 @@ def propose_held(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def propose_near(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
-  """Half closed on the cap where it lies, half open: up to 6 cm above it, 3 cm beside."""
+  """A quarter closed on the cap where it lies, the rest open: from around it to 12 cm above
+  and 6 cm beside, no distance rarer than the others. Drawn evenly over that volume, 5% were
+  within 1.5 cm, the only ones a policy solved, and it did not learn to pick up from there.
+  Spread as the fast port's scripted demonstration spreads its states; OmniReset stays within
+  2 cm of the grasp, closing. The far end leads on to `anywhere`."""
   c, n, dev = m.constants(), env.num_envs, env.device
-  shut = torch.rand(n, device=dev) < 0.5
+  shut = torch.rand(n, device=dev) < 0.25
+  far = _uniform(n, 0.0, 1.0, dev)
   wide = _uniform(n, _jaw(c["cap_d"] + 0.006), _jaw(0.07), dev)
   jaw = torch.where(shut, _jaw(c["cap_d"] + 3e-4), wide)
-  lift = torch.where(shut, 0.0, _uniform(n, 0.0, 0.06, dev))
+  lift = torch.where(shut, 0.0, far * _uniform(n, 0.0, 0.12, dev))
   q, p, _, found = arm_poses(env, jaw, _grasp(env, 0.0), lift, c["cap_r"])
-  xy = p[:, :2] + torch.where(shut[:, None], 0.0, _disc(n, 0.03, dev))
+  xy = p[:, :2] + torch.where(shut, 0.0, far)[:, None] * _disc(n, 0.06, dev)
   mug = m.sample_layouts(n, dev, 0.5)[2]
   target = q[:, :6].clone()
   target[shut, 5] = _uniform(n, float(_action(env)._lo[0, 5]), 0.0, dev)[shut]
@@ -385,11 +400,107 @@ def _action_range(env: ManagerBasedRlEnv, joint: int) -> tuple[float, float]:
   return float(act._lo[0, joint]), float(act._hi[0, joint])
 
 
+OVER, DOWN, CLOSE, CARRY, LET_GO = range(5)  # the script's phases
+GOING_DOWN, CLOSING, SCRIPT = 36, 12, 300  # frames: at most, exactly, a whole run
+
+
+def play_script(
+  env: ManagerBasedRlEnv,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Do the task by script in every env, from anywhere: (SCRIPT, num_envs, ...) states and
+  phases, and (num_envs,) the frame each was solved at, SCRIPT if it never was.
+
+  mjlab's differential IK moves the point a grasp holds, over the cap, down to it, up and
+  over the mug, leaning to the arm pose drawn for the grasp: 5 joints cannot hold a gripper
+  orientation. A cap that is not in hand while carrying is fetched again."""
+  c, n, dev = m.constants(), env.num_envs, env.device
+  act, robot = _action(env), env.scene[m.ROBOT]
+  shut, wide = _jaw(c["cap_d"] + 3e-4), _jaw(0.06)
+  grasp = _grasp(env, 0.0)
+  zero = torch.zeros(n, device=dev)
+  posture, p, _, found = arm_poses(env, zero + shut, grasp, zero, c["cap_r"])
+  start, free = propose_anywhere(env)
+  parts = split(start)
+  cap = _cap_pose(_on_table(p[:, :2], c["cap_h"] / 2), _cap_quat(n, dev))
+  clear = (parts["mug"][:, :2] - p[:, :2]).norm(dim=-1) >= c["cap_mug"]
+  hold(env, torch.cat([parts["joint_pos"], parts["target"], cap, parts["mug"]], -1), 1)
+
+  ik = DifferentialIKActionCfg(
+    entity_name=m.ROBOT,
+    actuator_names=tuple(act._target_names[:5]),
+    frame_name="gripper",
+    use_relative_mode=False,
+    orientation_weight=0.0,
+    posture_weight=0.02,
+  ).build(env)
+  ik._posture_target = posture[:, :5]
+  body = robot.find_bodies("gripper")[0][0]
+  up = torch.tensor([0.0, 0.0, 1.0], device=dev)
+  over_rim = c["mug_h"] + c["cap_h"] / 2 + 0.025
+  phase, since = torch.zeros(2, n, dtype=torch.long, device=dev)
+  solved_at = torch.full((n,), SCRIPT, device=dev)
+  states, phases = [], []
+  for t in range(SCRIPT):
+    states.append(read_states(env))
+    phases.append(phase)
+    solved_at = torch.where(m.solved(env) & (solved_at == SCRIPT), t, solved_at)
+    quat = robot.data.body_link_quat_w[:, body]
+    offset = quat_apply(quat, grasp)
+    point = robot.data.body_link_pos_w[:, body] + offset
+    centre = m.cap_centre_w(env)
+    mug = env.scene[m.MUG].data.root_link_pos_w + over_rim * up
+    above = centre + 0.05 * up * (phase == OVER)[:, None]
+    goal = torch.where((phase <= CLOSE)[:, None], above, mug)
+    # Up first, then across, over the cup's rim: a straight line knocks it over.
+    far = (goal - point)[:, :2].norm(dim=-1) > 0.04
+    goal[far, 2] = mug[far, 2]
+    low = far & (point[:, 2] < mug[:, 2] - 0.02)
+    goal[low, :2] = point[low, :2]
+    ik.process_actions(goal - offset)
+    step = torch.zeros(n, 6, device=dev)
+    step[:, :5] = 0.3 * ik.compute_dq()
+    step[phase == CLOSE, :5] = 0.0
+    gripped = (phase == CLOSE) | (phase == CARRY)
+    step[:, 5] = torch.where(gripped, act._lo[:, 5], wide) - act.target[:, 5]
+    env.step(step / act._scale)
+
+    off = (goal - point).norm(dim=-1)
+    lost = (phase == CARRY) & ((centre - point).norm(dim=-1) > 0.025)
+    done = torch.stack(
+      [
+        (off < 0.008) & ~far,
+        (off < 0.004) | (since >= GOING_DOWN),
+        since >= CLOSING,
+        (off < 0.008) & ~far,
+        zero > 0,
+      ]
+    )[phase, torch.arange(n, device=dev)]
+    was = phase
+    phase = torch.where(lost, OVER, phase + done.long())
+    since = torch.where(phase == was, since + 1, 0)
+  solved_at[~(found & free & clear)] = SCRIPT
+  return torch.stack(states), torch.stack(phases), solved_at
+
+
+def propose_scripted(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
+  """Moments of the runs that succeed, every phase as likely: a policy learns them from the
+  last to the first, and none may be thin (the fast port's rule)."""
+  states, phases, solved_at = play_script(env)
+  t = torch.arange(len(states), device=env.device)[:, None]
+  mine = torch.nn.functional.one_hot(phases, LET_GO + 1) * (t < solved_at)[..., None]
+  share = (mine / mine.sum(dim=0).clamp(min=1)).sum(dim=-1)  # of each moment, per env
+  won = (solved_at < len(states)).nonzero().flatten()  # a third or so of the runs
+  runs = won[torch.randint(len(won), (env.num_envs,), device=env.device)]
+  pick = torch.multinomial(share.T[runs], 1)[:, 0]
+  return states[pick, runs], torch.ones_like(runs, dtype=torch.bool)
+
+
 PROPOSE: dict[str, Callable[[ManagerBasedRlEnv], tuple[torch.Tensor, torch.Tensor]]] = {
   "goal": propose_goal,
   "held": propose_held,
   "near": propose_near,
   "anywhere": propose_anywhere,
+  "scripted": propose_scripted,
 }
 
 

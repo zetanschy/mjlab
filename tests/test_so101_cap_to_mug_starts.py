@@ -71,7 +71,7 @@ def test_a_kept_state_stays_put_and_is_not_solved(env, family: str) -> None:
   touching = m.fingers_on_cap(env).all(-1).float().mean()
   if family in ("goal", "held"):
     assert touching > 0.9
-  if family == "near":
+  if family in ("near", "scripted"):
     assert 0.1 < touching < 0.9  # some closed on the cap, some still open
 
 
