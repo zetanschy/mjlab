@@ -91,6 +91,7 @@ def so101_cap_to_mug_env_cfg(
   num_envs: int = 4096,
   p_open: float = 0.5,
   max_cap_mug: float | None = None,
+  substeps: int = twin.RL_SUBSTEPS,
 ) -> ManagerBasedRlEnvCfg:
   """The state teacher. p_open: share of caps lying open side up, as the twin's layouts
   (and so sim-eval's stages) draw them. Its collision is the same solid cylinder either
@@ -100,7 +101,7 @@ def so101_cap_to_mug_env_cfg(
   joints = tuple(twin.twin().units.URDF_JOINTS)
   scene = twin.scene_cfg(
     num_envs=num_envs,
-    substeps=twin.RL_SUBSTEPS,
+    substeps=substeps,
     n_caps=1,
     joint_pos=c2m.rest_joint_pos(),
     sensors=(
@@ -260,9 +261,9 @@ def so101_cap_to_mug_env_cfg(
     sim=SimulationCfg(
       nconmax=twin.RL_NCONMAX,
       njmax=twin.RL_NJMAX,
-      mujoco=MujocoCfg(**twin.mujoco_cfg_kwargs(twin.RL_SUBSTEPS, **twin.RL_SOLVER)),
+      mujoco=MujocoCfg(**twin.mujoco_cfg_kwargs(substeps, **twin.RL_SOLVER)),
     ),
-    decimation=twin.RL_SUBSTEPS,
+    decimation=substeps,
     episode_length_s=20.0,
   )
 
@@ -314,16 +315,21 @@ def so101_cap_to_mug_points_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
 BANK = twin.AGENT101 / "ckpt/starts/red_cup.pt"  # scripts/so101_twin/make_starts.py
 
 
-def so101_cap_to_mug_sgs_env_cfg(play: bool = False, **kwargs) -> ManagerBasedRlEnvCfg:
+def so101_cap_to_mug_sgs_env_cfg(
+  play: bool = False, num_envs: int = 8192, **kwargs
+) -> ManagerBasedRlEnvCfg:
   """The task the way OmniReset (arXiv 2603.15789) and SGS (2610.12465) train one: one
   success reward with SGS's weights and nothing about how to get there, episodes that start
   all along the task (cap_to_mug_resets), 10 Hz decisions and SGS's point-cloud actor. Going
   home is not learned: a script is to do it. play starts at rest on the task's own layouts."""
-  cfg = so101_cap_to_mug_points_env_cfg(play=play, **kwargs)
+  cfg = so101_cap_to_mug_points_env_cfg(play=play, num_envs=num_envs, **kwargs)
+  # Random play averages at most 6 contacts per env (a shared pool) and peaked at 634 rows in
+  # one env. Half the memory of twin.RL_NCONMAX and RL_NJMAX, so twice the envs fit.
+  cfg.sim.nconmax, cfg.sim.njmax = 48, 1000
   action = cfg.actions["joint_pos"]
   assert isinstance(action, c2m.IntegratedJointPositionActionCfg)
   action.frames = 3
-  cfg.decimation = action.frames * twin.RL_SUBSTEPS
+  cfg.decimation *= action.frames
   cfg.episode_length_s = 10.0
   if not play:
     cfg.events = {
@@ -370,8 +376,8 @@ def so101_cap_to_mug_sgs_env_cfg(play: bool = False, **kwargs) -> ManagerBasedRl
 
 def so101_cap_to_mug_sgs_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
   """SGS's PPO (UWLab nist/agents/rsl_rl_ppo_cfg.py): its network, rates and exploration
-  noise that depends on the state, over the PointNet above. At 4096 envs an update is its
-  131K steps. The noise range is the fast port's."""
+  noise that depends on the state, over the PointNet above. The noise range is the fast
+  port's, and so are many envs with short rollouts: 8192 x 16 is SGS's 131K steps."""
   cfg = so101_cap_to_mug_points_ppo_runner_cfg()
   for net in (cfg.actor, cfg.critic):
     net.hidden_dims = (512, 256, 128, 64)
@@ -382,6 +388,6 @@ def so101_cap_to_mug_sgs_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
     "std_range": (0.1, 10.0),
   }
   cfg.algorithm = replace(cfg.algorithm, entropy_coef=6e-3, learning_rate=1e-4)
-  cfg.num_steps_per_env = 32
+  cfg.num_steps_per_env = 16
   cfg.experiment_name = "so101_cap_to_mug_sgs"
   return cfg

@@ -70,7 +70,11 @@ TWIN_SUBSTEPS = 60  # the twin's own: dt = 1/1800 s
 #   Contacts peak at ~30 per world in a grasp; nconmax 96 / njmax 1500 leave margin.
 # The twin's fingers are kept: primitive-box proxies were no faster in realistic
 # motion and held the cap 3-5 deg more open.
+# With the objects on a plane (_plane_under_objects) 1/600 is as stable as 1/900 (about one
+# NaN in 500,000 10 Hz decisions), the recorded grasps lift as often (94 vs 93%), an old
+# teacher scores 0-5 points less, and it runs 1.4x as fast (RTX 5090). 1/450 goes NaN.
 RL_SUBSTEPS = 30
+RL_FAST_SUBSTEPS = 20
 RL_SOLVER = {"iterations": 20, "ls_iterations": 20, "tolerance": 1e-8}
 RL_NCONMAX, RL_NJMAX = 96, 1500
 AGENT101 = Path(os.environ.get("AGENT101_ROOT", Path(__file__).resolve().parents[7]))
@@ -373,6 +377,45 @@ def headlight(spec: mujoco.MjSpec) -> None:
   spec.visual.global_.offheight = max(spec.visual.global_.offheight, 480)
 
 
+def _plane_under_objects(spec: mujoco.MjSpec) -> None:
+  """The caps and the mug (or organizer) rest on a plane in the table's top face instead of
+  on its box, which still stops the arm.
+
+  mujoco_warp makes one contact between a cylinder and a box, where MuJoCo makes up to 5: a
+  cap at rest wobbled at 0.8 rad/s (0 in MuJoCo), and a cap on its edge could get a sideways
+  normal and send the step to NaN, once in 15,000 10 Hz decisions (now ~500,000). A plane's
+  contacts are exact. The arm keeps the box: with its fingers on the plane too, the recorded grasps
+  of episode 2 lifted 0 and 49% of 256 copies instead of 100 and 94%."""
+  table = spec.geom("robot/table")
+  R = np.zeros(9)
+  mujoco.mju_quat2Mat(R, table.quat)
+  table.parent.add_geom(
+    name="robot/table_top",
+    type=mujoco.mjtGeom.mjGEOM_PLANE,
+    size=table.size,
+    pos=table.pos + R.reshape(3, 3)[:, 2] * table.size[2],
+    quat=list(table.quat),
+    group=COLLISION_GROUP,
+    contype=2,
+    conaffinity=0,
+    condim=table.condim,
+    friction=list(table.friction),
+    solref=list(table.solref),
+    solimp=list(table.solimp),
+    margin=table.margin,
+    rgba=[0, 0, 0, 0],
+  )
+  table.contype = 0  # its conaffinity 1 still meets the arm's contype 1
+  for g in spec.geoms:
+    if g.contype and g.conaffinity:  # the objects: the arm has conaffinity 0
+      g.contype, g.conaffinity = 2, 3  # the plane, each other and the arm
+
+
+def _finish_scene(spec: mujoco.MjSpec) -> None:
+  headlight(spec)
+  _plane_under_objects(spec)
+
+
 def scene_cfg(
   num_envs: int = 1,
   substeps: int = TWIN_SUBSTEPS,
@@ -421,5 +464,5 @@ def scene_cfg(
     terrain=None,
     entities=entities,
     sensors=tuple(sensors),
-    spec_fn=headlight,
+    spec_fn=_finish_scene,
   )

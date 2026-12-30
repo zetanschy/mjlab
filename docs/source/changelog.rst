@@ -30,11 +30,16 @@ Added
 - ``Mjlab-CapToMug-So101-Twin-Sgs``: the cap-to-mug task trained as SGS does. One success
   reward, episodes that start from that bank, more often from the states that succeed about
   half the time, and decisions at 10 Hz, each sent to the servos as three 30 Hz targets
-  (``IntegratedJointPositionActionCfg.frames``).
+  (``IntegratedJointPositionActionCfg.frames``). ``-Sgs-Fast`` is the same task at 1/600 s
+  physics steps instead of 1/900, 1.4x as fast, for the first stage of a run.
 
 Changed
 ^^^^^^^
 
+- The agent_101 twin's caps, mug and organizer rest on a plane in the table's top face
+  (``twin.scene_cfg``) instead of on its box, which still stops the arm. mujoco_warp gives a
+  cylinder and a box one contact: caps at rest wobbled, and about one 10 Hz decision in
+  15,000 went NaN (now ~500,000).
 - ``Mjlab-CapToMug-So101-Twin`` moves the arm at 1 rad/s at most, the operator's own
   speed (it was 3), and pays for pushing an arm target into a clamp. A tipped mug or a
   lost cap costs up to 100, ramped in from iteration 800 to 1400: from the start, that
