@@ -11,6 +11,8 @@ families, built here from the twin's geometry alone, with no policy and no demon
 A state is proposed (PROPOSE), held still for SETTLE frames, and kept if it stays put
 (check: omnireset/mdp/terminations.py check_reset_state_success, on MuJoCo's contacts).
 scripts/so101_twin/make_starts.py fills a bank of them, UWLab's own StateBuffer.
+start_from_bank then starts every training episode from one, picked by SGS (arXiv
+2610.12465): more often the ones that end in success about half the time.
 
 A state is a (STATE_DIM,) row, positions relative to the env's origin: everything a reset
 has to put back. Velocities are 0.
@@ -21,8 +23,10 @@ from __future__ import annotations
 import functools
 import importlib
 import importlib.util
+import json
 import math
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -34,6 +38,7 @@ from mjlab.utils.lab_api.math import quat_apply, quat_from_angle_axis, quat_mul
 if TYPE_CHECKING:
   from mjlab.entity import Entity
   from mjlab.envs import ManagerBasedRlEnv
+  from mjlab.managers.event_manager import EventTermCfg
 
 FIELDS = {"joint_pos": 7, "target": 6, "cap": 7, "mug": 7}  # joint_pos: with Jaw_flex
 STATE_DIM = sum(FIELDS.values())
@@ -173,7 +178,7 @@ def check(
     "cap stayed": moved["cap"] < CAP_MOVES[family],
     "mug stayed": moved["mug"] < MUG_MOVES,
     "camera clear": m.metric_grip_cam_low(env) == 0,
-    "not yet solved": ~(m.cap_in_mug(env) & ~fingers.any(-1)),
+    "not yet solved": ~m.solved(env),
   }
   if family in ("goal", "held"):
     out["held"] = fingers.all(-1)
@@ -400,3 +405,98 @@ def settled(
   return read_states(env)[ok], {
     k: float(v.float().mean()) for k, v in conditions.items()
   }
+
+
+# --- the bank, and which of its states an episode starts from -------------------------------
+
+
+def twin_id() -> str:
+  """Changes with anything a start state was computed from: the scene, servos or mug."""
+  return f"{twin.scene().hash}-{twin.twin().objects.dims_hash(twin.mug_dims())}"
+
+
+def load_bank(path: Path, device):
+  """make_starts.py's bank, refused if the twin has changed since."""
+  if not path.is_file():
+    raise FileNotFoundError(
+      f"no start states at {path}: scripts/so101_twin/make_starts.py"
+    )
+  made_for = json.loads(path.with_suffix(".json").read_text())["twin"]
+  if made_for != twin_id():
+    raise ValueError(f"{path} was made for another twin ({made_for}, now {twin_id()})")
+  size = torch.load(path, map_location="cpu")["size"]
+  bank = uwlab("state_buffer").StateBuffer(size, STATE_DIM, device)
+  bank.load(str(path))
+  return bank
+
+
+def beta_sampling_probs(
+  success_rates: torch.Tensor,
+  target: float = 0.5,
+  kappa: float = 1.0,
+  temperature: float = 2.0,
+  eps: float = 1e-8,
+) -> torch.Tensor:
+  """How often to start from each state: a Beta kernel on its success rate, peaked at
+  `target`. kappa narrows the peak, temperature flattens it. UWLab's, unchanged:
+  nist/mdp/events.py, Copyright (c) 2022-2026 The Isaac Lab Project Developers and
+  2024-2026 The UW Lab Project Developers, BSD-3-Clause; that file needs Isaac Lab."""
+  t = max(0.0, min(1.0, target))
+  k = max(0.0, kappa)
+  a = 1.0 + k * t
+  b = 1.0 + k * (1.0 - t)
+  w = (success_rates + eps).pow(a - 1.0) * (1.0 - success_rates + eps).pow(b - 1.0)
+  w = w.clamp_min(eps)
+  return torch.softmax(torch.log(w + eps) / max(1.0, temperature), dim=0)
+
+
+class start_from_bank:
+  """Reset event: note how the episode that ends did, then start the next one from a bank
+  state. UWLab's reset_accumulator, with the bank made beforehand and a `uniform` share,
+  so that no state is forgotten. `memory`: the episodes a state's success rate is over.
+
+  shortcut: a resumed run starts its success rates over; save monitor.state_dict() with
+  the checkpoints if relearning them costs more than some tens of updates."""
+
+  def __init__(self, cfg: EventTermCfg, env: ManagerBasedRlEnv):
+    self.bank = load_bank(Path(cfg.params["bank"]), env.device)
+    n = len(self.bank)
+    self.success_rate = torch.full((n,), 0.5, device=env.device)
+    self.monitor = uwlab("success_monitor").SuccessMonitor(
+      n, cfg.params["memory"], env.device, self.success_rate
+    )
+    self.slots = torch.full((env.num_envs,), -1, device=env.device)
+    tags = torch.nn.functional.one_hot(self.bank.tags, len(self.bank.tag_names))
+    self.member = tags.float()  # (states, families)
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor | None,
+    bank: str,
+    memory: int,
+    kappa: float,
+    temperature: float,
+    uniform: float,
+  ) -> None:
+    del bank, memory  # used by __init__
+    if env_ids is None:
+      env_ids = torch.arange(env.num_envs, device=env.device)
+    slots = self.slots[env_ids]
+    ran = slots >= 0
+    if ran.any():
+      won = env.termination_manager.get_term("success")[env_ids].float()
+      self.monitor.success_update(slots[ran], won[ran])
+    probs = beta_sampling_probs(
+      self.success_rate, kappa=kappa, temperature=temperature, eps=1e-4
+    )
+    probs = (1 - uniform) * probs + uniform / len(probs)
+    slots = torch.multinomial(probs, len(env_ids), replacement=True)
+    self.slots[env_ids] = slots
+    write_states(env, env_ids, self.bank.sample(slots))
+    rate = self.success_rate @ self.member / self.member.sum(dim=0)
+    share = probs @ self.member
+    log = env.extras.setdefault("log", {})
+    for i, family in enumerate(self.bank.tag_names):
+      log[f"SGS/success_rate/{family}"] = rate[i]
+      log[f"SGS/share/{family}"] = share[i]

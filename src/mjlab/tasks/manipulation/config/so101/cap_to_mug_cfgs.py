@@ -20,6 +20,8 @@ on time (20 s; the demos took 10-30 s), a tipped mug or a lost cap.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from mjlab.asset_zoo.robots.so_arm101 import twin
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.managers.curriculum_manager import CurriculumTermCfg
@@ -37,6 +39,7 @@ from mjlab.utils.noise import UniformNoiseCfg as Unoise
 from mjlab.viewer import ViewerConfig
 
 from . import cap_to_mug_mdp as c2m
+from . import cap_to_mug_resets as resets
 from .rl_cfg import so101_push_t_ppo_runner_cfg
 
 ARM = ("Rotation", "Pitch", "Elbow", "Wrist_Pitch", "Wrist_Roll")
@@ -305,4 +308,80 @@ def so101_cap_to_mug_points_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
   cfg.actor.cnn_cfg = {"dims": (32, 64, 128)}
   cfg.obs_groups = {"actor": ("actor", "points"), "critic": ("critic",)}
   cfg.experiment_name = "so101_cap_to_mug_points_teacher"
+  return cfg
+
+
+BANK = twin.AGENT101 / "ckpt/starts/red_cup.pt"  # scripts/so101_twin/make_starts.py
+
+
+def so101_cap_to_mug_sgs_env_cfg(play: bool = False, **kwargs) -> ManagerBasedRlEnvCfg:
+  """The task the way OmniReset (arXiv 2603.15789) and SGS (2610.12465) train one: one
+  success reward with SGS's weights and nothing about how to get there, episodes that start
+  all along the task (cap_to_mug_resets), 10 Hz decisions and SGS's point-cloud actor. Going
+  home is not learned: a script is to do it. play starts at rest on the task's own layouts."""
+  cfg = so101_cap_to_mug_points_env_cfg(play=play, **kwargs)
+  action = cfg.actions["joint_pos"]
+  assert isinstance(action, c2m.IntegratedJointPositionActionCfg)
+  action.frames = 3
+  cfg.decimation = action.frames * twin.RL_SUBSTEPS
+  cfg.episode_length_s = 10.0
+  if not play:
+    cfg.events = {
+      "servo_friction": cfg.events["servo_friction"],
+      "start": EventTermCfg(
+        func=resets.start_from_bank,
+        mode="reset",
+        # The fast port's settings for one GPU, where a state is visited ~100 times a run:
+        # SGS remembers 100 episodes, with kappa 1, temperature 2 and no uniform share.
+        params={
+          "bank": str(BANK),
+          "memory": 16,
+          "kappa": 3.0,
+          "temperature": 1.0,
+          "uniform": 0.03,
+        },
+      ),
+    }
+  arm = SceneEntityCfg(c2m.ROBOT, joint_names=ARM)
+  failures = ("mug_tipped", "cap_lost", "too_fast")
+  cfg.rewards = {
+    "success": RewardTermCfg(
+      func=c2m.ended_by, weight=100.0, params={"terms": ("success",)}
+    ),
+    "failure": RewardTermCfg(
+      func=c2m.ended_by, weight=-1.0, params={"terms": failures}
+    ),
+    "action": RewardTermCfg(  # the excess over 0: the plain L2
+      func=c2m.penalty_action_excess, weight=-1e-5, params={"n": 6, "limit": 0.0}
+    ),
+    "action_rate": RewardTermCfg(func=mdp.action_rate_l2, weight=-1e-4),
+    "joint_vel": RewardTermCfg(
+      func=mdp.joint_vel_l2, weight=-1e-4, params={"asset_cfg": arm}
+    ),
+  }
+  cfg.terminations["success"] = TerminationTermCfg(func=c2m.solved)
+  cfg.terminations["too_fast"] = TerminationTermCfg(  # twice the servo's speed, as SGS
+    func=c2m.too_fast, params={"limit": 2 * twin.servo_goal_path()[1]}
+  )
+  cfg.curriculum = {}
+  del cfg.metrics["cap_in_mug_and_home"]
+  return cfg
+
+
+def so101_cap_to_mug_sgs_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
+  """SGS's PPO (UWLab nist/agents/rsl_rl_ppo_cfg.py): its network, rates and exploration
+  noise that depends on the state, over the PointNet above. At 4096 envs an update is its
+  131K steps. The noise range is the fast port's."""
+  cfg = so101_cap_to_mug_points_ppo_runner_cfg()
+  for net in (cfg.actor, cfg.critic):
+    net.hidden_dims = (512, 256, 128, 64)
+  cfg.actor.distribution_cfg = {
+    "class_name": "HeteroscedasticGaussianDistribution",
+    "init_std": 1.0,
+    "std_type": "log",
+    "std_range": (0.1, 10.0),
+  }
+  cfg.algorithm = replace(cfg.algorithm, entropy_coef=6e-3, learning_rate=1e-4)
+  cfg.num_steps_per_env = 32
+  cfg.experiment_name = "so101_cap_to_mug_sgs"
   return cfg

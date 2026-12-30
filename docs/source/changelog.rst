@@ -25,8 +25,12 @@ Added
 - Start states for the cap-to-mug task (``cap_to_mug_resets.py``), OmniReset's four families:
   the cap over the mug, held in the air, at the gripper, or anywhere. They come from the
   twin's geometry, with no policy or demonstration, and are kept if they stay put for 1 s.
-  ``scripts/so101_twin/make_starts.py`` saves a bank of them and a picture; no task uses it
-  yet. ``IntegratedJointPositionAction`` can now start from any pose's servo targets.
+  ``scripts/so101_twin/make_starts.py`` saves a bank of them and a picture.
+  ``IntegratedJointPositionAction`` can now start from any pose's servo targets.
+- ``Mjlab-CapToMug-So101-Twin-Sgs``: the cap-to-mug task trained as SGS does. One success
+  reward, episodes that start from that bank, more often from the states that succeed about
+  half the time, and decisions at 10 Hz, each sent to the servos as three 30 Hz targets
+  (``IntegratedJointPositionActionCfg.frames``).
 
 Changed
 ^^^^^^^

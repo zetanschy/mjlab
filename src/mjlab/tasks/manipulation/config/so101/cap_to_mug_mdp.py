@@ -106,8 +106,12 @@ class IntegratedJointPositionActionCfg(BaseActionCfg):
   `dead_time_frames` after it was sent, drawn per episode uniform in that range (the
   identified servo: twin.servo_goal_path), and the firmware slews toward it at
   `max_velocity` rad/s. (0, 0) and None send the target to the actuators at once.
+
+  `frames`: the 30 Hz targets one decision sends, the same step each time. With 3 (and
+  three frames of decimation) the policy decides at 10 Hz and the servos see no change.
   """
 
+  frames: int = 1
   target_limits: dict[str, tuple[float, float]] = field(default_factory=dict)
   dead_time_frames: tuple[float, float] = (0.0, 0.0)
   max_velocity: float | None = None
@@ -146,7 +150,8 @@ class IntegratedJointPositionAction(BaseAction):
     self._goal = self._target.clone()  # the firmware's slewed target
     self._slew = None if cfg.max_velocity is None else cfg.max_velocity * env.physics_dt
     self._rows = torch.arange(self.num_envs, device=self.device)
-    self._substep, self._decimation = 0, env.cfg.decimation
+    assert env.cfg.decimation % cfg.frames == 0, (env.cfg.decimation, cfg.frames)
+    self._substep, self._decimation = 0, env.cfg.decimation // cfg.frames
 
   @property
   def target(self) -> torch.Tensor:
@@ -154,14 +159,23 @@ class IntegratedJointPositionAction(BaseAction):
 
   def process_actions(self, actions: torch.Tensor) -> None:
     super().process_actions(actions)  # raw -> scale (+ clip): a per-frame delta
+    self._substep = 0
+
+  def _send(self) -> None:
     self._target = torch.clamp(
       self._target + self._processed_actions, self._lo, self._hi
     )
     self._sent = torch.cat([self._sent[:, 1:], self._target[:, None]], dim=1)
-    self._substep = 0
 
   def apply_actions(self) -> None:
-    j = frames_back(self._dead, self._substep, self._decimation)
+    substep = self._substep % self._decimation
+    if substep == 0:
+      # The env's "step" events run once per decision; the friction is due every frame.
+      if self._substep > 0:
+        friction = self._env.event_manager.get_term_cfg("servo_friction")
+        friction.func(self._env, None, **friction.params)
+      self._send()
+    j = frames_back(self._dead, substep, self._decimation)
     goal = self._sent[self._rows, SENT_FRAMES - 1 - j]
     if self._slew is not None:
       goal = torch.clamp(goal, self._goal - self._slew, self._goal + self._slew)
@@ -691,6 +705,12 @@ def penalty_action_excess(env: ManagerBasedRlEnv, n: int, limit: float) -> torch
   return torch.sum(torch.square((a.abs() - limit).clamp(min=0)), dim=1)
 
 
+def ended_by(env: ManagerBasedRlEnv, terms: tuple[str, ...]) -> torch.Tensor:
+  """1 on the step that any of these termination terms ends."""
+  done = [env.termination_manager.get_term(t) for t in terms]
+  return torch.stack(done).any(dim=0).float()
+
+
 def penalty_mug_moved(env: ManagerBasedRlEnv) -> torch.Tensor:
   """How far the mug has been pushed from where it started (m)."""
   mug_xy = env.scene[MUG].data.root_link_pos_w[:, :2] - _origins(env)[:, :2]
@@ -704,6 +724,17 @@ def mug_tipped(env: ManagerBasedRlEnv, min_up: float = 0.7) -> torch.Tensor:
   q = env.scene[MUG].data.root_link_quat_w
   z = torch.tensor([0.0, 0.0, 1.0], device=env.device).expand(q.shape[0], 3)
   return quat_apply(q, z)[:, 2] < min_up
+
+
+def solved(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """The task done: the cap in the mug, no finger on it, the mug upright."""
+  free = ~fingers_on_cap(env).any(dim=-1)
+  return cap_in_mug(env) & free & ~mug_tipped(env, 0.95)
+
+
+def too_fast(env: ManagerBasedRlEnv, limit: float) -> torch.Tensor:
+  """A joint moving faster than `limit` rad/s: something broke, no command does that."""
+  return (env.scene[ROBOT].data.joint_vel[:, :6].abs() > limit).any(dim=-1)
 
 
 def cap_lost(env: ManagerBasedRlEnv, reach: float = 0.55) -> torch.Tensor:

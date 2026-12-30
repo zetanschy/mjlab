@@ -47,7 +47,7 @@ def test_a_kept_state_stays_put_and_is_not_solved(env, family: str) -> None:
   still = resets.hold(env, again, 15)
   ok = torch.stack(list(resets.check(env, family, again, still).values())).all(dim=0)
   assert ok.float().mean() > 0.9
-  assert not (m.cap_in_mug(env) & ~m.fingers_on_cap(env).any(-1)).any()
+  assert not m.solved(env).any()
   touching = m.fingers_on_cap(env).all(-1).float().mean()
   if family in ("goal", "held"):
     assert touching > 0.9
@@ -64,5 +64,4 @@ def test_letting_go_over_the_mug_solves_it(env) -> None:
   open_jaw[:, 5] = 0.5
   for i in range(30):
     env.step(open_jaw if i < 12 else torch.zeros_like(open_jaw))
-  solved = m.cap_in_mug(env) & ~m.fingers_on_cap(env).any(-1)
-  assert solved.float().mean() > 0.4
+  assert m.solved(env).float().mean() > 0.4

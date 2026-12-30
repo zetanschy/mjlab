@@ -1,0 +1,135 @@
+"""The cap-to-mug task trained as SGS does: its sampler, its reward and its 10 Hz decisions
+(agent_101's sim/real2sim and thirdparty/uwlab needed)."""
+
+import ast
+import json
+
+import pytest
+import torch
+from conftest import get_test_device
+
+from mjlab.asset_zoo.robots.so_arm101 import twin
+from mjlab.envs import ManagerBasedRlEnv
+from mjlab.tasks.manipulation.config.so101 import cap_to_mug_cfgs as cfgs
+from mjlab.tasks.manipulation.config.so101 import cap_to_mug_mdp as m
+from mjlab.tasks.manipulation.config.so101 import cap_to_mug_resets as resets
+
+N = 32
+
+
+def make_env(cfg) -> ManagerBasedRlEnv:
+  torch.manual_seed(0)
+  env = ManagerBasedRlEnv(cfg=cfg, device=get_test_device())
+  env.reset()
+  return env
+
+
+def save_bank(path, states, tags, made_for=None):
+  bank = resets.uwlab("state_buffer").StateBuffer(
+    len(states), resets.STATE_DIM, states.device
+  )
+  bank.add(states)
+  bank.set_tag_names(["goal", "anywhere"])
+  bank.set_tags(torch.arange(len(states)), states.new_tensor(tags))
+  bank.save(str(path))
+  path.with_suffix(".json").write_text(
+    json.dumps({"twin": made_for or resets.twin_id()})
+  )
+
+
+def test_the_sampler_has_uwlabs_probabilities() -> None:
+  nist = "source/uwlab_tasks/uwlab_tasks/manager_based/manipulation/nist/mdp/events.py"
+  tree = ast.parse((twin.AGENT101 / "thirdparty/uwlab" / nist).read_text())
+  theirs = [n for n in tree.body if getattr(n, "name", "") == "beta_sampling_probs"]
+  scope: dict = {"torch": torch}
+  exec(compile(ast.Module(theirs, []), nist, "exec"), scope)
+  rates = torch.cat([torch.rand(500), torch.tensor([0.0, 0.5, 1.0])])
+  for kw in ({}, {"kappa": 3.0, "temperature": 1.0, "eps": 1e-4}):
+    ours = resets.beta_sampling_probs(rates, **kw)
+    assert torch.equal(ours, scope["beta_sampling_probs"](rates, **kw))
+    assert torch.isclose(ours.max(), ours[rates == 0.5][0])
+
+
+def test_a_bank_made_for_another_twin_is_refused(tmp_path) -> None:
+  save_bank(tmp_path / "b.pt", torch.zeros(2, resets.STATE_DIM), [0, 1], "another")
+  with pytest.raises(ValueError, match="another twin"):
+    resets.load_bank(tmp_path / "b.pt", "cpu")
+
+
+def test_three_30_hz_steps_are_one_10_hz_step() -> None:
+  envs = []
+  for task in (cfgs.so101_cap_to_mug_env_cfg, cfgs.so101_cap_to_mug_sgs_env_cfg):
+    cfg = task(play=True, num_envs=N)
+    cfg.rewards, cfg.terminations, cfg.curriculum = {}, {}, {}
+    envs.append(make_env(cfg))
+  fast, slow = envs
+  states, _ = resets.propose_held(fast)
+  for env in envs:
+    resets.write_states(env, torch.arange(N, device=env.device), states)
+    env.action_manager.reset(None)
+    env.sim.forward()
+    # the friction the last episode left, which the first frame still has
+    m.servo_friction(
+      env, None, **env.event_manager.get_term_cfg("servo_friction").params
+    )
+  for _ in range(4):
+    action = 2 * torch.rand(N, 6, device=fast.device) - 1
+    for _ in range(3):
+      fast.step(action)
+    slow.step(action)
+  target, friction, q = [], [], []
+  for env in envs:
+    act = env.action_manager.get_term("joint_pos")
+    assert isinstance(act, m.IntegratedJointPositionAction)
+    target.append(act.target)
+    friction.append(env.sim.model.dof_frictionloss[:, :6])
+    q.append(env.scene[m.ROBOT].data.joint_pos[:, :6])
+  assert torch.equal(target[0], target[1])
+  # medians: where the arm hits something, even two equal runs drift apart on the GPU
+  assert (friction[0] - friction[1]).abs().median() < 1e-6
+  assert (q[0] - q[1]).abs().median() < 1e-6
+  fast.close()
+  slow.close()
+
+
+def test_success_pays_and_is_credited_to_the_state_it_started_from(tmp_path) -> None:
+  """Two starts, and a policy that only opens the jaw: it solves the one over the mug and
+  runs out of time in the other."""
+  env = make_env(cfgs.so101_cap_to_mug_env_cfg(play=True, num_envs=N))
+  at_rest = resets.read_states(env)[:1]
+  over_mug, _ = resets.settled(env, "goal")
+  start = over_mug[torch.arange(N, device=env.device) % len(over_mug)]
+  open_jaw = torch.zeros(N, 6, device=env.device)
+  open_jaw[:, 5] = 0.5
+  resets.hold(env, start, 1)
+  for _ in range(30):
+    env.step(open_jaw)
+  best = start[m.solved(env)][:1]
+  assert len(best) == 1
+  env.close()
+
+  save_bank(tmp_path / "b.pt", torch.cat([best, at_rest]), [0, 1])
+  cfg = cfgs.so101_cap_to_mug_sgs_env_cfg(num_envs=N)
+  cfg.events["start"].params["bank"] = str(tmp_path / "b.pt")
+  cfg.episode_length_s = 2.0
+  env = make_env(cfg)
+  sampler = env.event_manager.get_term_cfg("start").func
+  arm_ids = env.scene[m.ROBOT].find_joints(cfgs.ARM)[0]
+  won, last = {0: 0, 1: 0}, torch.zeros_like(open_jaw)
+  for _ in range(45):
+    slots = sampler.slots.clone()
+    _, reward, _, _, _ = env.step(open_jaw)
+    success = env.termination_manager.get_term("success")
+    for s in won:
+      won[s] += int((success & (slots == s)).sum())
+    # by hand, where no reset has touched the state since
+    vel = env.scene[m.ROBOT].data.joint_vel[:, arm_ids]
+    penalty = 1e-5 * open_jaw.square().sum(1) + 1e-4 * (open_jaw - last).square().sum(1)
+    by_hand = -0.1 * (penalty + 1e-4 * vel.square().sum(1))
+    same = ~env.reset_buf
+    assert torch.allclose(reward[same], by_hand[same], atol=1e-5)
+    assert (reward[success] > 9.9).all()  # 100 x the 0.1 s step
+    last = torch.where(env.reset_buf[:, None], 0.0, open_jaw)
+  assert won[0] > 0 and won[1] == 0
+  assert sampler.success_rate[0] > 0.8 and sampler.success_rate[1] == 0
+  env.close()

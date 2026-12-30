@@ -8,8 +8,9 @@ Here each family gets the same share of the bank, and the random arm poses go th
 more filter the sim cannot do: its arm passes through itself, and the bench's wall is not
 in it (real2sim/mujoco/sysid.py's clearance check, which the real recorder also uses).
 
-OUTPUT: <out>, UWLab's StateBuffer.save format (data, tags, tag_names); <out>.json, how
-many proposals met each condition; <out>.png, a few states of each family.
+OUTPUT: <out>, UWLab's StateBuffer.save format (data, tags, tag_names); <out>.json, the
+twin they belong to and how many proposals met each condition; <out>.png, a few states of
+each family. The training task reads ckpt/starts/red_cup.pt.
 """
 
 from __future__ import annotations
@@ -149,7 +150,9 @@ def main() -> int:
   bank = resets.uwlab("state_buffer").StateBuffer(a.states, resets.STATE_DIM, a.device)
   report = fill(env, bank, list(resets.PROPOSE))
   bank.save(str(a.out))
-  a.out.with_suffix(".json").write_text(json.dumps(report, indent=2))
+  a.out.with_suffix(".json").write_text(
+    json.dumps({"twin": resets.twin_id(), **report}, indent=2)
+  )
   sheet(bank, a.out.with_suffix(".png"))
   print(f"wrote {len(bank)} states to {a.out}, and its .json and .png")
   return 0
