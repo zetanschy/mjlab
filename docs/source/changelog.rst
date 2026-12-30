@@ -32,10 +32,15 @@ Added
   half the time, and decisions at 10 Hz, each sent to the servos as three 30 Hz targets
   (``IntegratedJointPositionActionCfg.frames``). ``-Sgs-Fast`` is the same task at 1/600 s
   physics steps instead of 1/900, 1.4x as fast, for the first stage of a run.
+- ``SimulationCfg.nccdmax``: how many convex collisions to reserve GPU memory for, apart from
+  ``nconmax``. With 8 instead of 48, 16384 envs of ``Mjlab-CapToMug-So101-Twin-Sgs`` take
+  6.5 GB, and that is now its default.
 
 Changed
 ^^^^^^^
 
+- ``mjlab.rl.pointnet`` encodes its batch in chunks and recomputes them for the gradient: same
+  result, 4.5 GB or less instead of about 17 for 32768 clouds of 192 points.
 - The agent_101 twin's caps, mug and organizer rest on a plane in the table's top face
   (``twin.scene_cfg``) instead of on its box, which still stops the arm. mujoco_warp gives a
   cylinder and a box one contact: caps at rest wobbled, and about one 10 Hz decision in

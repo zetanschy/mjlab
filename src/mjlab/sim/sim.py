@@ -159,6 +159,11 @@ class SimulationCfg:
 
   Contacts exist in large heterogenous arrays: one world may have more than nconmax
   contacts. If None, a heuristic value is used."""
+  nccdmax: int | None = None
+  """Number of convex collisions to allocate per world, for each pair of geom types.
+
+  Shared by the worlds like nconmax, which is the value used if None. Each one takes about
+  20 KB of GPU memory for its search, far more than a contact does."""
   njmax: int | None = None
   """Number of constraints to allocate per world.
 
@@ -329,6 +334,7 @@ class Simulation:
       self._mj_data,
       nworld=self.num_envs,
       nconmax=self.cfg.nconmax,
+      nccdmax=self.cfg.nccdmax,
       njmax=self.cfg.njmax,
     )
 

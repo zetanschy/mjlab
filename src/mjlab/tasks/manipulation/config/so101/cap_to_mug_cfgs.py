@@ -302,8 +302,7 @@ def so101_cap_to_mug_points_env_cfg(
 
 
 def so101_cap_to_mug_points_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
-  """The state teacher's PPO with a PointNet (32-64-128, max-pooled) in the actor. Its
-  size and the 192 points keep a minibatch's activations (24576 samples) near 6 GB."""
+  """The state teacher's PPO with a PointNet (32-64-128, max-pooled) in the actor."""
   cfg = so101_cap_to_mug_ppo_runner_cfg()
   cfg.actor.class_name = "mjlab.rl.pointnet:PointNetModel"
   cfg.actor.cnn_cfg = {"dims": (32, 64, 128)}
@@ -316,7 +315,7 @@ BANK = twin.AGENT101 / "ckpt/starts/red_cup.pt"  # scripts/so101_twin/make_start
 
 
 def so101_cap_to_mug_sgs_env_cfg(
-  play: bool = False, num_envs: int = 8192, **kwargs
+  play: bool = False, num_envs: int = 16384, **kwargs
 ) -> ManagerBasedRlEnvCfg:
   """The task the way OmniReset (arXiv 2603.15789) and SGS (2610.12465) train one: one
   success reward with SGS's weights and nothing about how to get there, episodes that start
@@ -326,6 +325,10 @@ def so101_cap_to_mug_sgs_env_cfg(
   # Random play averages at most 6 contacts per env (a shared pool) and peaked at 634 rows in
   # one env. Half the memory of twin.RL_NCONMAX and RL_NJMAX, so twice the envs fit.
   cfg.sim.nconmax, cfg.sim.njmax = 48, 1000
+  if not play:
+    # At most 2.4 per env with every gripper holding a cap. A third of the GPU memory that
+    # 48 of them take, but too few for a single env.
+    cfg.sim.nccdmax = 8
   action = cfg.actions["joint_pos"]
   assert isinstance(action, c2m.IntegratedJointPositionActionCfg)
   action.frames = 3
@@ -377,7 +380,7 @@ def so101_cap_to_mug_sgs_env_cfg(
 def so101_cap_to_mug_sgs_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
   """SGS's PPO (UWLab nist/agents/rsl_rl_ppo_cfg.py): its network, rates and exploration
   noise that depends on the state, over the PointNet above. The noise range is the fast
-  port's, and so are many envs with short rollouts: 8192 x 16 is SGS's 131K steps."""
+  port's, and so are many envs with short rollouts: 16384 x 8 is SGS's 131K steps."""
   cfg = so101_cap_to_mug_points_ppo_runner_cfg()
   for net in (cfg.actor, cfg.critic):
     net.hidden_dims = (512, 256, 128, 64)
@@ -388,6 +391,6 @@ def so101_cap_to_mug_sgs_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
     "std_range": (0.1, 10.0),
   }
   cfg.algorithm = replace(cfg.algorithm, entropy_coef=6e-3, learning_rate=1e-4)
-  cfg.num_steps_per_env = 16
+  cfg.num_steps_per_env = 8
   cfg.experiment_name = "so101_cap_to_mug_sgs"
   return cfg

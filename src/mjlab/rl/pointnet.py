@@ -15,10 +15,17 @@ import torch
 import torch.nn as nn
 from rsl_rl.models.mlp_model import MLPModel
 from tensordict import TensorDict
+from torch.utils.checkpoint import checkpoint
 
 
 class PointNet(nn.Module):
-  """(B, P, C) -> (B, dims[-1]): a per-point MLP, then the max over the points."""
+  """(B, P, C) -> (B, dims[-1]): a per-point MLP, then the max over the points.
+
+  It takes CHUNK clouds at a time and computes each chunk again for its gradient, instead of
+  keeping every point's activations: the same result in a fraction of the memory (32768
+  clouds of 192 points: 17 GB kept whole)."""
+
+  CHUNK = 4096
 
   def __init__(self, in_channels: int, dims: tuple[int, ...] = (64, 128, 256)) -> None:
     super().__init__()
@@ -30,6 +37,13 @@ class PointNet(nn.Module):
     self.output_dim = in_channels
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
+    if not torch.is_grad_enabled():
+      return torch.cat([self._encode(c) for c in x.split(self.CHUNK)])
+    return torch.cat(
+      [checkpoint(self._encode, c, use_reentrant=False) for c in x.split(self.CHUNK)]
+    )
+
+  def _encode(self, x: torch.Tensor) -> torch.Tensor:
     return self.mlp(x).amax(dim=-2)
 
 
