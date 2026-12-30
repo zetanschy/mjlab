@@ -58,6 +58,12 @@ from mjlab.tasks.manipulation.config.so101 import cap_to_mug_mdp as m
 from mjlab.tasks.registry import load_rl_cfg, load_runner_cls
 
 TASK = "Mjlab-CapToMug-So101-Twin"
+# The teacher's task -> its env: the state teacher, or the point-cloud one (same scene,
+# rewards and critic state; its actor sees surface points instead of poses).
+ENV_CFGS = {
+  TASK: cfgs.so101_cap_to_mug_env_cfg,
+  "Mjlab-CapToMug-So101-Twin-Points": cfgs.so101_cap_to_mug_points_env_cfg,
+}
 FPS = 30
 CAMS = {
   "front": (96, 72),
@@ -74,8 +80,8 @@ def _twin_dr():
   return importlib.import_module("real2sim.live.dr")
 
 
-def env_cfg(n: int):
-  cfg = cfgs.so101_cap_to_mug_env_cfg(play=True, num_envs=n, p_open=0.5)
+def env_cfg(n: int, task: str = TASK):
+  cfg = ENV_CFGS[task](play=True, num_envs=n, p_open=0.5)
   cfg.episode_length_s = EPISODE_S
   return cfg
 
@@ -206,6 +212,7 @@ def main() -> int:
     description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
   )
   p.add_argument("--checkpoint", required=True, type=Path)
+  p.add_argument("--task", default=TASK, choices=sorted(ENV_CFGS), help="the teacher's")
   p.add_argument("--out", required=True, type=Path)
   p.add_argument("--episodes", type=int, default=2000)
   p.add_argument("--num-envs", type=int, default=256)
@@ -223,10 +230,10 @@ def main() -> int:
   a.out.mkdir(parents=True, exist_ok=True)
   n, dev = a.num_envs, a.device
 
-  env = ManagerBasedRlEnv(cfg=env_cfg(n), device=dev)
-  agent_cfg = load_rl_cfg(TASK)
+  env = ManagerBasedRlEnv(cfg=env_cfg(n, a.task), device=dev)
+  agent_cfg = load_rl_cfg(a.task)
   vec = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
-  runner_cls = load_runner_cls(TASK)
+  runner_cls = load_runner_cls(a.task)
   assert runner_cls is not None
   runner = runner_cls(vec, asdict(agent_cfg), device=dev)
   runner.load(
@@ -292,7 +299,8 @@ def main() -> int:
       buf["qpos"][rows, ti] = qpos
       buf["joint_pos"][rows, ti] = robot.data.joint_pos[:, :6]
       buf["joint_vel"][rows, ti] = robot.data.joint_vel[:, :6]
-      buf["privileged"][rows, ti] = torch.as_tensor(obs["actor"])
+      # The critic's: the full noise-free state for either teacher.
+      buf["privileged"][rows, ti] = torch.as_tensor(obs["critic"])
       buf["teacher_action"][rows, ti], buf["action"][rows, ti] = clean, act
       obs, rew, dones, extras = vec.step(act)
       buf["reward"][rows, ti] = rew
@@ -342,7 +350,7 @@ def main() -> int:
         shard, pending = shard + 1, []
 
   info = {
-    "task": TASK,
+    "task": a.task,
     "checkpoint": str(a.checkpoint),
     "fps": FPS,
     "episodes": saved,

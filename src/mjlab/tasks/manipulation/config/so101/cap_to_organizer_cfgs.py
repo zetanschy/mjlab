@@ -93,6 +93,7 @@ def so101_cap_to_organizer_env_cfg(
     "org_tipped": TerminationTermCfg(func=c2o.org_tipped),
     "cap_lost": TerminationTermCfg(func=c2m.cap_lost),
   }
+  cfg.curriculum = {}  # cap-to-mug's ramps a "crash" reward this task has not
   cfg.metrics = {
     "cap_in_target": MetricsTermCfg(func=c2o.metric_cap_in_target, reduce="last"),
     "cap_in_target_and_home": MetricsTermCfg(

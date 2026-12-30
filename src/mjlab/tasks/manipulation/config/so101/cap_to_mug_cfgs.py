@@ -7,20 +7,22 @@ Physics: the twin at the measured RL settings (twin.RL_*): dt 1/900, 30 substeps
 control step, so the policy acts at the robot's 30 Hz.
 
 Action: an integrated joint target per joint (cap_to_mug_mdp.IntegratedJointPosition
-ActionCfg), up to 0.05 rad per frame on the arm (1.5 rad/s; the identified servo
-slews at 5.3) and 0.1 on the jaw.
+ActionCfg), clipped to MAX_ARM_SPEED on the arm (the identified servo slews at 5.3
+rad/s) and 0.2 rad per frame on the jaw.
 
 Rewards, in stages: reach the cap, close the jaw there, both fingers on it, lift it
 over the 12 cm rim, carry it over the mug's axis, lower it in, have it inside (the
 twin's cap_in_mug), let go, get clear of the mug, then return to the rest pose and stay
-still. Penalties: action rate, joint limits, pushing the mug.
-Episodes end on time (20 s; the demos took 10-30 s), a tipped mug or a lost cap.
+still. Penalties: action rate, pushing an arm target into a clamp, joint limits,
+pushing the mug, ending in a crash (ramped in once the task is learned). Episodes end
+on time (20 s; the demos took 10-30 s), a tipped mug or a lost cap.
 """
 
 from __future__ import annotations
 
 from mjlab.asset_zoo.robots.so_arm101 import twin
 from mjlab.envs import ManagerBasedRlEnvCfg
+from mjlab.managers.curriculum_manager import CurriculumTermCfg
 from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.metrics_manager import MetricsTermCfg
 from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
@@ -39,7 +41,13 @@ from .rl_cfg import so101_push_t_ppo_runner_cfg
 
 ARM = ("Rotation", "Pitch", "Elbow", "Wrist_Pitch", "Wrist_Roll")
 ACTION_SCALE = {**dict.fromkeys(ARM, 0.05), "Jaw": 0.1}  # rad per 30 Hz frame
-ACTION_CLIP = {**dict.fromkeys(ARM, (-0.1, 0.1)), "Jaw": (-0.2, 0.2)}
+# The operator's 90th-percentile joint speed in cap_to_mug_real_50 is 0.7-1.3 rad/s
+# (8.6-18 s a demo). Clipped at 3 rad/s (raw actions are unbounded), model_3700 ran most
+# joints at 2-3 rad/s and did the task in 2.1 s; ~10% of episodes tipped the mug or lost
+# the cap.
+MAX_ARM_SPEED = 1.0  # rad/s
+_ARM_STEP = MAX_ARM_SPEED / 30
+ACTION_CLIP = {**dict.fromkeys(ARM, (-_ARM_STEP, _ARM_STEP)), "Jaw": (-0.2, 0.2)}
 # Wrist_Roll's target stays where the operator kept it: the 0.5-99.5% range of
 # cap_to_mug_real_50 (-2.93..-0.93 rad, rest -1.43) plus a little. Unlimited, the teacher
 # grasped rolled ~180 deg from rest, the grip camera under the gripper and at the table.
@@ -170,17 +178,49 @@ def so101_cap_to_mug_env_cfg(
     # cap earns; the arm stopped 1.5 rad short of a path a scripted move took 93% safely.
     "home": RewardTermCfg(func=c2m.reward_home, weight=10.0),
     "action_rate": RewardTermCfg(func=mdp.action_rate_l2, weight=-0.01),
+    # The crash-penalised policy held arm joints still by pushing their targets into a
+    # clamp (raw ~2; a full-speed step needs 0.67), and the wrist roll stayed pinned at
+    # -0.90, 0.53 rad from rest: 0% home at iteration 3300 with 93% placed. Only the push
+    # past a full step pays, on the arm only: an L2 on all six raw actions, added from
+    # 3300, got it home but doubled the drops and stalls before placing (the jaw squeezes
+    # by holding its target at the closed clamp).
+    "action_excess": RewardTermCfg(
+      func=c2m.penalty_action_excess,
+      weight=-0.2,
+      params={"n": len(ARM), "limit": _ARM_STEP / ACTION_SCALE[ARM[0]]},
+    ),
     "joint_limits": RewardTermCfg(
       func=mdp.joint_pos_limits,
       weight=-1.0,
       params={"asset_cfg": SceneEntityCfg(c2m.ROBOT, joint_names=joints)},
     ),
     "mug_moved": RewardTermCfg(func=c2m.penalty_mug_moved, weight=-2.0),
+    # -100 per tipped mug or lost cap (x dt = 1/30): about what a finished episode is
+    # worth at gamma 0.99. Losing the rest of the episode alone cost a crash 1-2 s in
+    # little, the payoff being discounted, and ~10% of episodes crashed.
+    "crash": RewardTermCfg(func=mdp.is_terminated, weight=-3000.0),
   }
   terminations = {
     "time_out": TerminationTermCfg(func=mdp.time_out, time_out=True),
     "mug_tipped": TerminationTermCfg(func=c2m.mug_tipped),
     "cap_lost": TerminationTermCfg(func=c2m.cap_lost),
+  }
+  # From the start, the crash penalty kept it from ever grasping (1263 iterations); without
+  # it, it grasped by 200 and placed by 550. So it ramps in once the task is learned.
+  # Steps are env steps: 24 per iteration.
+  curriculum = {
+    "crash_weight": CurriculumTermCfg(
+      func=mdp.reward_curriculum,
+      params={
+        "reward_name": "crash",
+        "stages": [
+          {"step": 0, "weight": 0.0},
+          {"step": 800 * 24, "weight": -300.0},
+          {"step": 1100 * 24, "weight": -1000.0},
+          {"step": 1400 * 24, "weight": -3000.0},
+        ],
+      },
+    ),
   }
   return ManagerBasedRlEnvCfg(
     scene=scene,
@@ -189,6 +229,7 @@ def so101_cap_to_mug_env_cfg(
     events=events,
     rewards=rewards,
     terminations=terminations,
+    curriculum=curriculum,
     # reduce="last", computed each step before any reset: logging them from the reset
     # event read a state sim.reset had already restored, so "and_home" was always 0.
     metrics={
@@ -222,4 +263,40 @@ def so101_cap_to_mug_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
   cfg = so101_push_t_ppo_runner_cfg()
   cfg.experiment_name = "so101_cap_to_mug_teacher"
   cfg.max_iterations = 3_000
+  return cfg
+
+
+def so101_cap_to_mug_points_env_cfg(
+  play: bool = False, **kwargs
+) -> ManagerBasedRlEnvCfg:
+  """The state teacher's task, but the actor sees the scene as points (the SGS paper's
+  point-cloud teacher, arXiv 2610.12465): its joints, gripper position and last action,
+  plus the cap's and the mug's surfaces in the gripper frame (c2m.obs_points). No poses,
+  handle yaw, cap side or finger contacts: what a camera student can recover. The
+  critic keeps the full state."""
+  cfg = so101_cap_to_mug_env_cfg(play=play, **kwargs)
+  state = _state_terms(noise=True)
+  proprio = {k: state[k] for k in ("joint_pos", "joint_vel", "ee", "actions")}
+  cfg.observations["actor"] = ObservationGroupCfg(proprio, enable_corruption=not play)
+  cfg.observations["points"] = ObservationGroupCfg(
+    {
+      "points": ObservationTermCfg(
+        func=c2m.obs_points,
+        # 2 mm per point and step while training, as SGS noised theirs.
+        params={"n_cap": 64, "n_mug": 128, "noise": 0.0 if play else 0.002},
+      )
+    },
+    enable_corruption=False,
+  )
+  return cfg
+
+
+def so101_cap_to_mug_points_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
+  """The state teacher's PPO with a PointNet (32-64-128, max-pooled) in the actor. Its
+  size and the 192 points keep a minibatch's activations (24576 samples) near 6 GB."""
+  cfg = so101_cap_to_mug_ppo_runner_cfg()
+  cfg.actor.class_name = "mjlab.rl.pointnet:PointNetModel"
+  cfg.actor.cnn_cfg = {"dims": (32, 64, 128)}
+  cfg.obs_groups = {"actor": ("actor", "points"), "critic": ("critic",)}
+  cfg.experiment_name = "so101_cap_to_mug_points_teacher"
   return cfg

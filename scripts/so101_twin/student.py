@@ -185,11 +185,25 @@ def main() -> int:
   p.add_argument("--val", type=float, default=0.05, help="share of episodes held out")
   p.add_argument("--seed", type=int, default=0)
   p.add_argument("--device", default="cuda:0")
+  p.add_argument(
+    "--clip-labels",
+    action="store_true",
+    help="clip the teacher's actions to the action clip (the step they execute)",
+  )
   a = p.parse_args()
   torch.manual_seed(a.seed)
   dev = a.device
 
   d, ep = load(a.data, dev)
+  if a.clip_labels:
+    # Past its clip every action executes the same step, so learn the executed one: the
+    # point-cloud teacher's jaw actions reach |50| (p99) where 2 already saturates.
+    joints = list(twin.twin().units.URDF_JOINTS)
+    lo, hi = (
+      torch.tensor([cfgs.ACTION_CLIP[j][k] / cfgs.ACTION_SCALE[j] for j in joints])
+      for k in (0, 1)
+    )
+    d["teacher_action"] = d["teacher_action"].float().clamp(lo.to(dev), hi.to(dev))
   n_ep = int(ep.max()) + 1
   val_eps = torch.randperm(n_ep, device=dev)[: max(1, round(a.val * n_ep))]
   is_val = torch.isin(ep, val_eps)

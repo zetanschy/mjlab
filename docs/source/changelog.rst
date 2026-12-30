@@ -18,10 +18,19 @@ Added
   per episode and observed as privileged state. It keeps ``Mjlab-CapToMug-So101-Twin``'s
   physics, action, sensors, stages and PPO, and its observation has the same size and
   order. ``check_twin.py static`` also compares the organizer entity with the twin's.
+- ``Mjlab-CapToMug-So101-Twin-Points``: the cap-to-mug teacher with an actor that sees
+  the cap's and the mug's surfaces as points in the gripper frame, through a PointNet
+  (``mjlab.rl.pointnet``), instead of their poses. ``collect.py --task`` collects from
+  either teacher, and ``student.py --clip-labels`` learns the step an action executes.
 
 Changed
 ^^^^^^^
 
+- ``Mjlab-CapToMug-So101-Twin`` moves the arm at 1 rad/s at most, the operator's own
+  speed (it was 3), and pays for pushing an arm target into a clamp. A tipped mug or a
+  lost cap costs up to 100, ramped in from iteration 800 to 1400: from the start, that
+  penalty kept the policy from ever grasping.
+  ``Mjlab-CapToOrganizer-So101-Twin`` shares the action, so it slows to 1 rad/s too.
 - ``Mjlab-CapToMug-So101-Twin``'s ``clear`` reward counts the grasp site's height from
   the mug's floor instead of its rim, so climbing out of the mug pays. With the servo
   dead time the policy let go 9-10.5 cm below the rim, where the rim-based term paid

@@ -74,6 +74,8 @@ register_mjlab_task(
 if (_twin_root := _twin.AGENT101 / "sim" / "real2sim").is_dir():
   from .cap_to_mug_cfgs import (
     so101_cap_to_mug_env_cfg,
+    so101_cap_to_mug_points_env_cfg,
+    so101_cap_to_mug_points_ppo_runner_cfg,
     so101_cap_to_mug_ppo_runner_cfg,
   )
 
@@ -82,6 +84,14 @@ if (_twin_root := _twin.AGENT101 / "sim" / "real2sim").is_dir():
     env_cfg=so101_cap_to_mug_env_cfg(),
     play_env_cfg=so101_cap_to_mug_env_cfg(play=True),
     rl_cfg=so101_cap_to_mug_ppo_runner_cfg(),
+    runner_cls=ManipulationOnPolicyRunner,
+  )
+
+  register_mjlab_task(
+    task_id="Mjlab-CapToMug-So101-Twin-Points",
+    env_cfg=so101_cap_to_mug_points_env_cfg(),
+    play_env_cfg=so101_cap_to_mug_points_env_cfg(play=True),
+    rl_cfg=so101_cap_to_mug_points_ppo_runner_cfg(),
     runner_cls=ManipulationOnPolicyRunner,
   )
 

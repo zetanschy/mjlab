@@ -422,6 +422,73 @@ def obs_fingers_on_cap(env: ManagerBasedRlEnv) -> torch.Tensor:
   return fingers_on_cap(env).float()
 
 
+def surface_points(m: mujoco.MjModel, body: str, n: int, seed: int = 0) -> np.ndarray:
+  """(n, 3) points drawn uniformly by area over the visual meshes (geom group 2) of
+  `body`, in the body frame."""
+  b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, body)
+  tris = []
+  for g in np.flatnonzero((m.geom_bodyid == b) & (m.geom_group == 2)):
+    mid = m.geom_dataid[g]
+    if m.geom_type[g] != mujoco.mjtGeom.mjGEOM_MESH or mid < 0:
+      continue
+    v = m.mesh_vert[m.mesh_vertadr[mid] : m.mesh_vertadr[mid] + m.mesh_vertnum[mid]]
+    f = m.mesh_face[m.mesh_faceadr[mid] : m.mesh_faceadr[mid] + m.mesh_facenum[mid]]
+    rot = np.zeros(9)
+    mujoco.mju_quat2Mat(rot, m.geom_quat[g])
+    tris.append((v @ rot.reshape(3, 3).T + m.geom_pos[g])[f])
+  t = np.concatenate(tris)  # (F, 3 corners, 3)
+  area = np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=-1)
+  rng = np.random.default_rng(seed)
+  i = rng.choice(len(t), n, p=area / area.sum())
+  u, w = rng.random((2, n, 1))
+  flip = u + w > 1  # fold the square onto the triangle
+  u, w = np.where(flip, 1 - u, u), np.where(flip, 1 - w, w)
+  return t[i, 0] + u * (t[i, 1] - t[i, 0]) + w * (t[i, 2] - t[i, 0])
+
+
+class obs_points:
+  """(B, n_cap + n_mug, 5): points on the cap's and the mug's visual surfaces in the
+  gripper body frame (dm), then a one-hot of which object. Each call draws a fresh subset
+  of a fixed bank of surface samples per object, plus Gaussian noise (m). The whole
+  surface, hidden faces included: geometry, not a camera's view."""
+
+  def __init__(self, cfg, env: ManagerBasedRlEnv):
+    m, dev = env.sim.mj_model, env.device
+    bank = cfg.params.get("bank", 2048)
+    self._banks = [
+      torch.tensor(surface_points(m, f"{o}/{o}", bank, seed=i), device=dev).float()
+      for i, o in enumerate((CAP, MUG))
+    ]
+    self._gripper = env.scene[ROBOT].find_bodies("gripper")[0][0]
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    n_cap: int = 128,
+    n_mug: int = 256,
+    noise: float = 0.0,
+    bank: int = 2048,
+  ) -> torch.Tensor:
+    del bank  # used by __init__
+    robot: Entity = env.scene[ROBOT]
+    g_pos = robot.data.body_link_pos_w[:, self._gripper]
+    g_inv = quat_inv(robot.data.body_link_quat_w[:, self._gripper])
+    nb, out = g_pos.shape[0], []
+    for k, (obj, n) in enumerate(((CAP, n_cap), (MUG, n_mug))):
+      data = env.scene[obj].data
+      bank_k = self._banks[k]
+      p = bank_k[torch.randint(len(bank_k), (nb, n), device=env.device)]
+      p = quat_apply(data.root_link_quat_w[:, None].expand(nb, n, 4), p)
+      p = p + (data.root_link_pos_w - g_pos)[:, None]
+      p = quat_apply(g_inv[:, None].expand(nb, n, 4), p)
+      if noise > 0:
+        p = p + noise * torch.randn_like(p)
+      one_hot = torch.zeros(nb, n, 2, device=env.device)
+      one_hot[..., k] = 1.0
+      out.append(torch.cat([10.0 * p, one_hot], dim=-1))
+    return torch.cat(out, dim=1)
+
+
 # --- rewards -------------------------------------------------------------------------
 
 
@@ -585,6 +652,13 @@ def reward_home(env: ManagerBasedRlEnv, std: float = 3.0) -> torch.Tensor:
   # Scaled by reward_clear (which carries the cap-in-mug gate): from the rim the straight
   # joint-space way home tipped the mug in 79% of scripted tries, lifted 5 cm first in 14%.
   return reward_clear(env) * (near + (d < HOME_RAD).float() * still)
+
+
+def penalty_action_excess(env: ManagerBasedRlEnv, n: int, limit: float) -> torch.Tensor:
+  """Sum over the first n raw actions of (|a| - limit)^2 where |a| > limit: the push past
+  the largest step the clip lets through, which only holds a target against a clamp."""
+  a = env.action_manager.action[:, :n]
+  return torch.sum(torch.square((a.abs() - limit).clamp(min=0)), dim=1)
 
 
 def penalty_mug_moved(env: ManagerBasedRlEnv) -> torch.Tensor:
