@@ -224,6 +224,26 @@ def vary_servo_friction(
   _state(env)["friction_gain"].uniform_(*gain)
 
 
+@requires_model_fields("actuator_gainprm", "actuator_biasprm", "dof_damping")
+def vary_gripper(
+  env: ManagerBasedRlEnv, env_ids: torch.Tensor | None, gain: tuple[float, float]
+) -> None:
+  """Startup event, after the ones for every servo: the gripper's stiffness and its damping
+  (the servo's and the joint's, which set its speed), a factor each, even in log."""
+  del env_ids  # all of them
+  robot: Entity = env.scene[ROBOT]
+  model, plain = env.sim.model, env.sim.get_default_field
+  joint = robot.indexing.joint_ids[robot.find_joints("Jaw")[0][0]]
+  dof = env.sim.mj_model.jnt_dofadr[int(joint)]
+  act = int((env.sim.mj_model.actuator_trnid[:, 0] == int(joint)).nonzero()[0][0])
+  low, high = (math.log(x) for x in gain)
+  kp, kd = torch.empty(2, env.num_envs, device=env.device).uniform_(low, high).exp()
+  model.actuator_gainprm[:, act, 0] = plain("actuator_gainprm")[act, 0] * kp
+  model.actuator_biasprm[:, act, 1] = plain("actuator_biasprm")[act, 1] * kp
+  model.actuator_biasprm[:, act, 2] = plain("actuator_biasprm")[act, 2] * kd
+  model.dof_damping[:, dof] = plain("dof_damping")[dof] * kd
+
+
 # --- state helpers -------------------------------------------------------------------
 
 

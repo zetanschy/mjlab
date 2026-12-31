@@ -17,8 +17,8 @@ THE PICTURES are the live twin's look, by MuJoCo's own renderer (collect.TwinRen
 --workers processes: mujoco_warp's are flat, and a student of those scored 0/20 there.
 
 WHAT VARIES (--plain: nothing): the bench of -Sgs-Dr, one per env; per episode the lights, the
-colours and the camera mounts (live/dr.py); per picture the zoom, exposure, colour balance,
-blur and noise (augment).
+camera mounts, every surface and the arm's cables (looks.py), and how late each camera is; per
+picture the zoom, exposure, colour balance, blur and noise (augment).
 
 ON A ROBOT: the run ends by writing student.ts (export), which ./robot sim-eval and the web UI
 load. eval_student.py scores the .pt here.
@@ -42,7 +42,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import wandb
-from collect import TwinRenderer, local_qpos
+from collect import local_qpos
+from looks import LooksRenderer
 from PIL import Image
 from student import contract
 from torch import nn
@@ -63,6 +64,9 @@ SIZES = {
 SS = 2  # render supersampling
 HOLD = 15  # decisions (1.5 s) after the drop
 LIMIT = 2.0  # an action's speed limit: past it, every action is the same move
+LATE = (
+  3.0  # frames: how old a picture can be. The real ones are 2.3 (front) and 1.4 (grip)
+)
 ACT_STD = 0.1  # the student's noise where it is trained, as UWLab's
 RESNET18 = "https://download.pytorch.org/models/resnet18-f37072fd.pth"
 
@@ -131,13 +135,13 @@ def where_they_are(env: ManagerBasedRlEnv) -> torch.Tensor:
 
 def _draw_envs(mine: range, nq: int, qpos, images, pipe) -> None:
   """A worker: draws its envs' pictures from the shared qpos each time it is told to."""
-  n = len(qpos) // nq
-  qpos = np.frombuffer(qpos, np.float32).reshape(n, nq)
+  qpos = np.frombuffer(qpos, np.float32).reshape(len(SIZES), -1, nq)
+  n = qpos.shape[1]
   out = {
     c: np.frombuffer(images[c], np.uint8).reshape(n, h, w, 3)
     for c, (w, h) in SIZES.items()
   }
-  renderer = TwinRenderer(student_env_cfg(1, play=True), nq, SIZES, SS)
+  renderer = LooksRenderer(student_env_cfg(1, play=True), nq, SIZES, SS)
   looks: dict[int, dict] = {}
   while True:
     try:
@@ -149,7 +153,8 @@ def _draw_envs(mine: range, nq: int, qpos, images, pipe) -> None:
         looks[i] = renderer.draw(np.random.default_rng(seeds[i]))
       if i in looks:
         renderer.look(looks[i])
-      renderer.frame(qpos[i], {c: x[i] for c, x in out.items()})
+      for k, (c, x) in enumerate(out.items()):
+        renderer.frame(qpos[k, i], {c: x[i]})
     pipe.send(True)
 
 
@@ -161,9 +166,11 @@ class Pictures:
     n, self.env, self.vary = env.num_envs, env, vary
     ctx, nq = mp.get_context("forkserver"), env.sim.mj_model.nq
     ctx.set_forkserver_preload(["collect"])  # the workers share its imports: 1.3 GB
-    qpos = ctx.RawArray("f", n * nq)
+    qpos = ctx.RawArray("f", len(SIZES) * n * nq)
     images = {c: ctx.RawArray("B", n * h * w * 3) for c, (w, h) in SIZES.items()}
-    self.qpos = np.frombuffer(qpos, np.float32).reshape(n, nq)
+    self.qpos = torch.frombuffer(qpos, dtype=torch.float32).view(len(SIZES), n, nq)
+    self.last = local_qpos(env)
+    self.late = torch.zeros(len(SIZES), n, 1, device=env.device)  # in decisions
     self.images = {
       c: torch.frombuffer(images[c], dtype=torch.uint8).view(n, h, w, 3)
       for c, (w, h) in SIZES.items()
@@ -178,7 +185,15 @@ class Pictures:
 
   def start(self, new: torch.Tensor) -> None:
     """new: the envs whose episode just started, which get a look of their own."""
-    self.qpos[:] = local_qpos(self.env).cpu().numpy()
+    new = new.to(self.env.device)
+    if self.vary:
+      late = LATE / 3 * torch.rand_like(self.late)
+      self.late = torch.where(new[:, None], late, self.late)
+    now = local_qpos(self.env)
+    self.last[new] = now[new]
+    # Between two decisions, 0.1 s apart, everything moves nearly in a straight line.
+    self.qpos[:] = torch.lerp(now, self.last, self.late)
+    self.last = now
     seeds = torch.randint(2**31, new.shape)
     seeds = torch.where(new.cpu() & self.vary, seeds, -1).tolist()
     for p in self.pipes:
@@ -202,11 +217,11 @@ def augment(x: torch.Tensor) -> torch.Tensor:
   k = torch.tensor([0.12, 0.23, 0.30, 0.23, 0.12], device=x.device)  # sigma 1.5 px
   k = torch.outer(k, k).expand(3, 1, 5, 5)
   x = torch.lerp(x, F.conv2d(F.pad(x, (2,) * 4, "replicate"), k, groups=3), u(0, 1))
-  x = x * u(0.8, 1.2) * u(0.95, 1.05, 3)  # exposure, white balance
+  x = x * u(0.6, 1.4) * u(0.85, 1.15, 3)  # exposure, white balance
   mean = x.mean(dim=(1, 2, 3), keepdim=True)
-  x = mean + (x - mean) * u(0.85, 1.15)  # contrast
+  x = mean + (x - mean) * u(0.75, 1.25)  # contrast
   grey = x.mean(dim=1, keepdim=True)
-  x = grey + (x - grey) * u(0.7, 1.3)  # saturation
+  x = grey + (x - grey) * u(0.5, 1.5)  # saturation
   return (x + 0.015 * torch.randn_like(x)).clamp(0, 1)
 
 
@@ -444,6 +459,12 @@ def main() -> int:
     locating = F.mse_loss(where.float(), b["where"])
     opt.zero_grad(set_to_none=True)
     (acting + locating).backward()
+    grads = [p.grad for p in student.parameters() if p.grad is not None]
+    if not nn.utils.get_total_norm(grads).isfinite():
+      # One such step makes every weight NaN: it ended a run at 7.7M decisions.
+      fine = {k: bool(x.isfinite().all()) for k, x in b.items()}
+      print(f"[skipped a step] {acting=} {locating=} finite: {fine}", flush=True)
+      return {}
     nn.utils.clip_grad_norm_(student.head.parameters(), 1.0)
     opt.step()
     return {"loss/act": acting.detach(), "loss/locate": locating.detach()}
@@ -527,6 +548,8 @@ def main() -> int:
       wandb.log(row, step=(it + 1) * n)
       print(json.dumps(row), flush=True)
     if (it + 1) % 500 == 0 or it + 1 == total:
+      if not all(p.isfinite().all() for p in student.parameters()):
+        raise RuntimeError("the student is NaN; student.pt is the last good one")
       state = {"model": student, "opt": opt, "sched": sched}
       state = {k: v.state_dict() for k, v in state.items()} | {"iteration": it + 1}
       torch.save(state, a.out / "student.tmp")

@@ -136,13 +136,24 @@ def test_success_pays_and_is_credited_to_the_state_it_started_from(tmp_path) -> 
   env.close()
 
 
+def test_the_policy_sees_its_last_action_within_the_speed_limit() -> None:
+  env = make_env(cfgs.so101_cap_to_mug_sgs_env_cfg(play=True, num_envs=2))
+  action = torch.tensor([[5.0, -5.0, 1.0, 0.0, 0.5, -2.0]] * 2, device=env.device)
+  obs = env.step(action)[0]
+  assert torch.equal(obs["actor"][:, -6:], action.clamp(-2, 2))
+  assert torch.equal(env.action_manager.action, action)  # seen cut, kept whole
+  env.close()
+
+
 def test_every_env_gets_its_own_bench() -> None:
   """-Dr: each env's arm, weights and surfaces differ, inside their ranges, and stay."""
   env = make_env(cfgs.so101_cap_to_mug_sgs_env_cfg(play=True, num_envs=256, vary=True))
   model, plain = env.sim.model, env.sim.get_default_field
   robot, cap, mug = (env.scene[n] for n in (m.ROBOT, m.CAP, m.MUG))
   dofs = robot.indexing.joint_v_adr[robot.find_joints(cfgs.ARM)[0]]
-  acts = robot.actuators[0].global_ctrl_ids
+  acts = robot.actuators[0].global_ctrl_ids[:5]
+  jaw_dof = robot.indexing.joint_v_adr[robot.find_joints("Jaw")[0]]
+  jaw = robot.actuators[0].global_ctrl_ids[5:6]
   grams = [1e3 * model.body_mass[:, e.indexing.body_ids].sum(1) for e in (cap, mug)]
   table = robot.indexing.geom_ids[robot.find_geoms("table_top")[0]]
   drawn = {
@@ -152,6 +163,16 @@ def test_every_env_gets_its_own_bench() -> None:
       1.2,
     ),
     "damping": (model.dof_damping[:, dofs] / plain("dof_damping")[dofs], 0.8, 1.2),
+    "gripper kp": (
+      model.actuator_gainprm[:, jaw, 0] / plain("actuator_gainprm")[jaw, 0],
+      0.5,
+      2.0,
+    ),
+    "gripper damping": (
+      model.dof_damping[:, jaw_dof] / plain("dof_damping")[jaw_dof],
+      0.5,
+      2.0,
+    ),
     "friction": (m._state(env)["friction_gain"], 0.8, 1.2),
     "encoders": (robot.data.encoder_bias[:, :6].rad2deg(), -1.0, 1.0),
     "cap": (grams[0], 1.5, 3.0),
@@ -168,8 +189,9 @@ def test_every_env_gets_its_own_bench() -> None:
     assert (x.amin(0) >= low - 1e-4).all() and (x.amax(0) <= high + 1e-4).all(), name
     assert (x.amin(0) < low + margin).all() and (x.amax(0) > high - margin).all(), name
   # a servo's kp is its gain and its bias: one draw, or it would push at its target
-  bias = model.actuator_biasprm[:, acts, 1]
-  assert torch.equal(bias, -model.actuator_gainprm[:, acts, 0])
+  bias = model.actuator_biasprm[:, robot.actuators[0].global_ctrl_ids, 1]
+  gain = model.actuator_gainprm[:, robot.actuators[0].global_ctrl_ids, 0]
+  assert torch.equal(bias, -gain)
   # the friction rises with the load and is still the env's own
   before = m._state(env)["friction_gain"].clone()
   env.step(torch.zeros(256, 6, device=env.device))

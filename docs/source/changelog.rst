@@ -30,7 +30,9 @@ Added
   ``IntegratedJointPositionAction`` can now start from any pose's servo targets.
 - ``scripts/so101_twin/dagger.py``: the two-camera cap-to-cup student, trained by DAgger from
   the point-cloud teacher while the pictures are drawn in the live twin's look by worker
-  processes that share ``collect.py``'s renderer. The bench, the look and the pictures vary.
+  processes that share ``collect.py``'s renderer. The bench, the look and the pictures vary:
+  ``looks.py`` gives the table, the arm, the cap and the cup random textures and colours, and
+  the arm cables, and each camera is up to 3 frames late.
   ``eval_student.py`` scores it on the benchmark's stages with ``eval_teacher.py``'s grading.
   A run ends by writing the ``.ts`` that agent_101's live twin and real arm load.
 - ``Mjlab-CapToMug-So101-Twin-Sgs``: the cap-to-mug task trained as SGS does. One success
@@ -40,7 +42,8 @@ Added
   ``-Sgs-Fast`` is the same task at 1/600 s physics steps instead of 1/900, 1.4x as fast,
   for the first stage of a run.
   ``-Sgs-Dr``, for the last, gives every env its own bench: the servos' identified numbers
-  +-20%, encoder errors, the weights of the cap and the cup, and the surfaces' friction.
+  +-20%, the gripper's stiffness and damping x0.5 to x2, encoder errors, the weights of the
+  cap and the cup, and the surfaces' friction.
 - ``SimulationCfg.nccdmax``: how many convex collisions to reserve GPU memory for, apart from
   ``nconmax``. With 8 instead of 48, 16384 envs of ``Mjlab-CapToMug-So101-Twin-Sgs`` take
   6.5 GB, and that is now its default.

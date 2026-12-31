@@ -360,6 +360,8 @@ def _variation() -> dict[str, EventTermCfg]:
       dr.joint_armature, ranges=known, operation="scale", asset_cfg=servos
     ),
     "vary_friction": event(c2m.vary_servo_friction, gain=known),
+    # OmniReset's range. A twin whose gripper was 2.3x too fast cost the first student.
+    "vary_gripper": event(c2m.vary_gripper, gain=(0.5, 2.0)),
     "vary_encoders": event(dr.encoder_bias, bias_range=(-bias, bias), asset_cfg=servos),
     "vary_cap": weight(c2m.CAP, 0.0015, 0.003, twin.scene().cap_dims()["mass"]),
     "vary_cup": weight(c2m.MUG, 0.005, 0.018, twin.mug_dims()["mass"]),
@@ -394,6 +396,9 @@ def so101_cap_to_mug_sgs_env_cfg(
   # 1 ran half the joints at full speed, too rough to close on a cap, and past the limit
   # nothing kept the noise from growing (to 5).
   action.scale = {**ACTION_SCALE, **dict.fromkeys(ARM, 0.05 / action.frames)}
+  # The policy sees its last action as the speed limit cut it, as the student does: a
+  # teacher used to seeing the rest wins 91% instead of 96% where dagger.py cuts it.
+  cfg.observations["actor"].terms["actions"].clip = (-2.0, 2.0)
   cfg.decimation *= action.frames
   cfg.episode_length_s = 10.0
   if not play:

@@ -108,13 +108,14 @@ class TwinRenderer:
     for k in ("ambient", "diffuse", "specular"):
       setattr(v.headlight, k, getattr(look.headlight, k))
     v.quality.shadowsize = look.quality.shadowsize
+    self.extend(scene.spec)
     m = self.model = scene.compile()
     assert m.nq == nq, f"render model nq {m.nq} != the env's {nq}"
     self.data = mujoco.MjData(m)
     self.r = {c: mujoco.Renderer(m, h * ss, w * ss) for c, (w, h) in sizes.items()}
     self.dr = _twin_dr()
     self.key = m.light("robot/key").id
-    self.mat = m.material("robot/look_table").id
+    self.table = m.geom("robot/look_table").id
     self.cap = m.geom("cap0/cap0_vis").id
     self.mug = [m.geom("mug/mug_body_vis").id]  # the red outside
     printed = np.array(twin.twin().model.COLORS["printed"][:3])
@@ -131,13 +132,18 @@ class TwinRenderer:
       for k in (
         "light_diffuse",
         "light_dir",
-        "mat_rgba",
         "geom_rgba",
         "cam_pos",
         "cam_quat",
       )
     }
     self.ambient = m.vis.headlight.ambient.copy()
+
+  def extend(self, spec: mujoco.MjSpec) -> None:
+    """More in the scene before it is compiled (looks.py)."""
+
+  def decorate(self, scene: mujoco.MjvScene) -> None:
+    """More in each picture, once the bodies are placed (looks.py)."""
 
   def draw(self, rng: np.random.Generator) -> dict:
     return self.dr.draw("visual", rng)["visual"]
@@ -160,9 +166,8 @@ class TwinRenderer:
     )[1:]
     m.light_dir[self.key] = l2 / np.linalg.norm(l2)
     m.vis.headlight.ambient[:] = self.ambient * v["ambient_gain"]
-    m.mat_rgba[self.mat, :3] = np.clip(
-      n["mat_rgba"][self.mat, :3] * v["mat_gain"], 0, 1
-    )
+    # The geom's colour, which its material's only stands in for at MuJoCo's default grey.
+    m.geom_rgba[self.table, :3] = n["geom_rgba"][self.table, :3] * v["mat_gain"]
     m.geom_rgba[self.cap, :3] = v["cap_rgb"]
     for i in self.mug:
       m.geom_rgba[i, :3] = np.clip(n["geom_rgba"][i, :3] * v["mug_gain"], 0, 1)
@@ -173,13 +178,15 @@ class TwinRenderer:
       m.cam_quat[cid] = d._quat_mul(n["cam_quat"][cid], d._small_rot(v[f"{c}_cam_deg"]))
 
   def frame(self, qpos: np.ndarray, out: dict[str, np.ndarray]) -> None:
-    """One local qpos, seen by every camera, into out[camera] (h, w, 3) uint8."""
+    """One local qpos, seen by the cameras of `out`, into out[camera] (h, w, 3) uint8."""
     self.data.qpos[:] = qpos
     mujoco.mj_kinematics(self.model, self.data)
     mujoco.mj_camlight(self.model, self.data)
-    for c, r in self.r.items():
+    for c, x in out.items():
+      r = self.r[c]
       r.update_scene(self.data, camera=self.cams[c])
-      out[c][:] = Image.fromarray(r.render()).reduce(self.ss)
+      self.decorate(r.scene)
+      x[:] = Image.fromarray(r.render()).reduce(self.ss)
 
   def episode(self, qpos: np.ndarray, rng: np.random.Generator) -> dict:
     """front, grip (L, h, w, 3) uint8 for an episode's (L, nq) local qpos; the draw."""
