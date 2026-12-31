@@ -97,12 +97,19 @@ if (_twin_root := _twin.AGENT101 / "sim" / "real2sim").is_dir():
     runner_cls=ManipulationOnPolicyRunner,
   )
 
-  # -Fast: coarser physics, for the first stage; the other resumes from its checkpoints.
-  for name, substeps in (("", _twin.RL_SUBSTEPS), ("-Fast", _twin.RL_FAST_SUBSTEPS)):
+  # -Fast: coarser physics, for the first stage; the plain one resumes from its checkpoints,
+  # and -Dr, where every env has its own arm, weights and surfaces, from the plain one's.
+  for name, substeps, vary in (
+    ("", _twin.RL_SUBSTEPS, False),
+    ("-Fast", _twin.RL_FAST_SUBSTEPS, False),
+    ("-Dr", _twin.RL_SUBSTEPS, True),
+  ):
     register_mjlab_task(
       task_id=f"Mjlab-CapToMug-So101-Twin-Sgs{name}",
-      env_cfg=so101_cap_to_mug_sgs_env_cfg(substeps=substeps),
-      play_env_cfg=so101_cap_to_mug_sgs_env_cfg(play=True, substeps=substeps),
+      env_cfg=so101_cap_to_mug_sgs_env_cfg(substeps=substeps, vary=vary),
+      play_env_cfg=so101_cap_to_mug_sgs_env_cfg(
+        play=True, substeps=substeps, vary=vary
+      ),
       rl_cfg=so101_cap_to_mug_sgs_ppo_runner_cfg(),
       runner_cls=ManipulationOnPolicyRunner,
     )

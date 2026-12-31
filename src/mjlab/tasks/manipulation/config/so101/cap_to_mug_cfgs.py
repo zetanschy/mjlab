@@ -20,10 +20,12 @@ on time (20 s; the demos took 10-30 s), a tipped mug or a lost cap.
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 
 from mjlab.asset_zoo.robots.so_arm101 import twin
 from mjlab.envs import ManagerBasedRlEnvCfg
+from mjlab.envs.mdp import dr
 from mjlab.managers.curriculum_manager import CurriculumTermCfg
 from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.metrics_manager import MetricsTermCfg
@@ -314,13 +316,68 @@ def so101_cap_to_mug_points_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
 BANK = twin.AGENT101 / "ckpt/starts/red_cup.pt"  # scripts/so101_twin/make_starts.py
 
 
+def _variation() -> dict[str, EventTermCfg]:
+  """What the real bench may differ by, as OmniReset: the servos' identified numbers +-20%,
+  and wider where nothing measured them (the weights, the surfaces' friction, live/dr.py's
+  ranges). Drawn once per env, so a run sees as many benches as it has envs."""
+  known, ranges = (0.8, 1.2), twin.twin().dr.RANGES
+  bias = math.radians(ranges["sensor_bias_deg"])
+  servos = SceneEntityCfg(
+    c2m.ROBOT, joint_names=tuple(twin.twin().units.URDF_JOINTS), preserve_order=True
+  )
+
+  def event(func, **params) -> EventTermCfg:
+    return EventTermCfg(func=func, mode="startup", params=params)
+
+  def weight(name: str, low: float, high: float, now: float) -> EventTermCfg:
+    # kg. pseudo_inertia scales mass and inertia together, by exp(2 alpha).
+    alpha = (0.5 * math.log(low / now), 0.5 * math.log(high / now))
+    body = SceneEntityCfg(name, body_names=(name,))
+    return event(dr.pseudo_inertia, alpha_range=alpha, asset_cfg=body)
+
+  def surface(name: str, geoms: str) -> EventTermCfg:
+    return event(
+      dr.geom_friction,
+      ranges=ranges["contact_friction_gain"],
+      operation="scale",
+      shared_random=True,
+      asset_cfg=SceneEntityCfg(name, geom_names=(geoms,)),
+    )
+
+  return {
+    "vary_gains": event(
+      dr.pd_gains, kp_range=known, kd_range=known, asset_cfg=SceneEntityCfg(c2m.ROBOT)
+    ),
+    "vary_effort": event(
+      dr.effort_limits,
+      effort_limit_range=ranges["effort_gain"],
+      asset_cfg=SceneEntityCfg(c2m.ROBOT),
+    ),
+    "vary_damping": event(
+      dr.joint_damping, ranges=known, operation="scale", asset_cfg=servos
+    ),
+    "vary_armature": event(
+      dr.joint_armature, ranges=known, operation="scale", asset_cfg=servos
+    ),
+    "vary_friction": event(c2m.vary_servo_friction, gain=known),
+    "vary_encoders": event(dr.encoder_bias, bias_range=(-bias, bias), asset_cfg=servos),
+    "vary_cap": weight(c2m.CAP, 0.0015, 0.003, twin.scene().cap_dims()["mass"]),
+    "vary_cup": weight(c2m.MUG, 0.005, 0.018, twin.mug_dims()["mass"]),
+    "vary_cap_surface": surface(c2m.CAP, "cap0_collision"),
+    "vary_cup_surface": surface(c2m.MUG, "mug_(floor|wall).*"),
+    "vary_finger_surface": surface(c2m.ROBOT, "(fixed|moving)_finger_.*"),
+    "vary_table_surface": surface(c2m.ROBOT, "table_top"),
+  }
+
+
 def so101_cap_to_mug_sgs_env_cfg(
-  play: bool = False, num_envs: int = 16384, **kwargs
+  play: bool = False, num_envs: int = 16384, vary: bool = False, **kwargs
 ) -> ManagerBasedRlEnvCfg:
   """The task the way OmniReset (arXiv 2603.15789) and SGS (2610.12465) train one: one
   success reward with SGS's weights and nothing about how to get there, episodes that start
   all along the task (cap_to_mug_resets), 10 Hz decisions and SGS's point-cloud actor. Going
-  home is not learned: a script is to do it. play starts at rest on the task's own layouts."""
+  home is not learned: a script is to do it. play starts at rest on the task's own layouts.
+  vary: every env its own arm, weights and surfaces (_variation), for the last stage."""
   cfg = so101_cap_to_mug_points_env_cfg(play=play, num_envs=num_envs, **kwargs)
   # Random play averages at most 6 contacts per env (a shared pool) and peaked at 634 rows in
   # one env, a policy in training at 1062. Less memory than twin.RL_NCONMAX and RL_NJMAX.
@@ -356,6 +413,8 @@ def so101_cap_to_mug_sgs_env_cfg(
         },
       ),
     }
+  if vary:
+    cfg.events.update(_variation())
   arm = SceneEntityCfg(c2m.ROBOT, joint_names=ARM)
   failures = ("mug_tipped", "cap_lost", "too_fast")
   cfg.rewards = {

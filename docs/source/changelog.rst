@@ -34,6 +34,8 @@ Added
   (``IntegratedJointPositionActionCfg.frames``); an action of 1 is 0.05 rad per decision.
   ``-Sgs-Fast`` is the same task at 1/600 s physics steps instead of 1/900, 1.4x as fast,
   for the first stage of a run.
+  ``-Sgs-Dr``, for the last, gives every env its own bench: the servos' identified numbers
+  +-20%, encoder errors, the weights of the cap and the cup, and the surfaces' friction.
 - ``SimulationCfg.nccdmax``: how many convex collisions to reserve GPU memory for, apart from
   ``nconmax``. With 8 instead of 48, 16384 envs of ``Mjlab-CapToMug-So101-Twin-Sgs`` take
   6.5 GB, and that is now its default.

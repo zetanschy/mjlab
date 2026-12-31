@@ -134,3 +134,48 @@ def test_success_pays_and_is_credited_to_the_state_it_started_from(tmp_path) -> 
   assert won[0] > 0 and won[1] == 0
   assert sampler.success_rate[0] > 0.8 and sampler.success_rate[1] == 0
   env.close()
+
+
+def test_every_env_gets_its_own_bench() -> None:
+  """-Dr: each env's arm, weights and surfaces differ, inside their ranges, and stay."""
+  env = make_env(cfgs.so101_cap_to_mug_sgs_env_cfg(play=True, num_envs=256, vary=True))
+  model, plain = env.sim.model, env.sim.get_default_field
+  robot, cap, mug = (env.scene[n] for n in (m.ROBOT, m.CAP, m.MUG))
+  dofs = robot.indexing.joint_v_adr[robot.find_joints(cfgs.ARM)[0]]
+  acts = robot.actuators[0].global_ctrl_ids
+  grams = [1e3 * model.body_mass[:, e.indexing.body_ids].sum(1) for e in (cap, mug)]
+  table = robot.indexing.geom_ids[robot.find_geoms("table_top")[0]]
+  drawn = {
+    "kp": (
+      model.actuator_gainprm[:, acts, 0] / plain("actuator_gainprm")[acts, 0],
+      0.8,
+      1.2,
+    ),
+    "damping": (model.dof_damping[:, dofs] / plain("dof_damping")[dofs], 0.8, 1.2),
+    "friction": (m._state(env)["friction_gain"], 0.8, 1.2),
+    "encoders": (robot.data.encoder_bias[:, :6].rad2deg(), -1.0, 1.0),
+    "cap": (grams[0], 1.5, 3.0),
+    "cup": (grams[1], 5.0, 18.0),
+    "table": (
+      model.geom_friction[:, table, 0] / plain("geom_friction")[table, 0],
+      0.7,
+      1.3,
+    ),
+  }
+  for name, (x, low, high) in drawn.items():
+    x = x.reshape(256, -1)
+    margin = 0.1 * (high - low)
+    assert (x.amin(0) >= low - 1e-4).all() and (x.amax(0) <= high + 1e-4).all(), name
+    assert (x.amin(0) < low + margin).all() and (x.amax(0) > high - margin).all(), name
+  # a servo's kp is its gain and its bias: one draw, or it would push at its target
+  bias = model.actuator_biasprm[:, acts, 1]
+  assert torch.equal(bias, -model.actuator_gainprm[:, acts, 0])
+  # the friction rises with the load and is still the env's own
+  before = m._state(env)["friction_gain"].clone()
+  env.step(torch.zeros(256, 6, device=env.device))
+  term = env.event_manager.get_term_cfg("servo_friction").params
+  alone = model.dof_frictionloss[:, dofs[0]] / before[:, 0]
+  assert (alone >= term["base"][0] - 1e-5).all()
+  env.reset()
+  assert torch.equal(m._state(env)["friction_gain"], before)
+  env.close()

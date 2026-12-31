@@ -212,9 +212,16 @@ def servo_friction(
   names = list(twin.twin().units.URDF_JOINTS)
   dofs = robot.indexing.joint_v_adr[robot.find_joints(names, preserve_order=True)[0]]
   load = env.sim.data.qfrc_bias[:, dofs].abs()
-  env.sim.model.dof_frictionloss[:, dofs] = load.new_tensor(base) + (
-    load * load.new_tensor(per_load)
-  )
+  friction = load.new_tensor(base) + load * load.new_tensor(per_load)
+  env.sim.model.dof_frictionloss[:, dofs] = friction * _state(env)["friction_gain"]
+
+
+def vary_servo_friction(
+  env: ManagerBasedRlEnv, env_ids: torch.Tensor | None, gain: tuple[float, float]
+) -> None:
+  """Startup event: a factor per env and servo, which servo_friction applies."""
+  del env_ids  # all of them
+  _state(env)["friction_gain"].uniform_(*gain)
 
 
 # --- state helpers -------------------------------------------------------------------
@@ -411,7 +418,10 @@ def reset_layout(
 def _state(env: ManagerBasedRlEnv) -> dict:
   st = getattr(env, "_cap_to_mug", None)
   if st is None:
-    st = {"mug_xy0": torch.zeros(env.num_envs, 2, device=env.device)}
+    st = {
+      "mug_xy0": torch.zeros(env.num_envs, 2, device=env.device),
+      "friction_gain": torch.ones(env.num_envs, 6, device=env.device),
+    }
     env._cap_to_mug = st  # type: ignore[attr-defined]
   return st
 
@@ -420,10 +430,11 @@ def _state(env: ManagerBasedRlEnv) -> dict:
 
 
 def obs_joint_pos(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """Joint positions relative to the rest pose (rad)."""
+  """Joint positions relative to the rest pose (rad), as the encoders read them: off by
+  their calibration error where the task varies it."""
   robot: Entity = env.scene[ROBOT]
   rest = torch.as_tensor(constants()["rest"], dtype=torch.float32, device=env.device)
-  return robot.data.joint_pos[:, :6] - rest
+  return robot.data.joint_pos_biased[:, :6] - rest
 
 
 def obs_joint_vel(env: ManagerBasedRlEnv) -> torch.Tensor:
