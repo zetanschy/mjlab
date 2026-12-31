@@ -31,6 +31,7 @@ Added
 - ``scripts/so101_twin/dagger.py``: the two-camera cap-to-cup student, trained by DAgger from
   the point-cloud teacher while the pictures are drawn in the live twin's look by worker
   processes that share ``collect.py``'s renderer. The bench, the look and the pictures vary.
+  ``eval_student.py`` scores it on the benchmark's stages with ``eval_teacher.py``'s grading.
 - ``Mjlab-CapToMug-So101-Twin-Sgs``: the cap-to-mug task trained as SGS does. One success
   reward, episodes that start from that bank, more often from the states that succeed about
   half the time, and decisions at 10 Hz, each sent to the servos as three 30 Hz targets

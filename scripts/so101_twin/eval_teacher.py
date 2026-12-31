@@ -4,8 +4,8 @@
       --stages ../../outputs/sim_eval/openpi_pi05_lora_cap_to_mug_sim_50/trials.jsonl \
       --out ../../outputs/sim_eval/mjlab_teacher_12299
 
-(env -u PYTHONPATH MUJOCO_GL=egl first.) The two-camera student is scored in the live twin
-instead (./robot sim-eval --policy <student>.ts): it renders as the real camera sees.
+(env -u PYTHONPATH MUJOCO_GL=egl first.) eval_student.py scores dagger.py's two-camera student
+with the same grading. ./robot sim-eval scores a student in the live twin.
 
 THE STAGES are the ones every pi0.5 model was scored on by ./robot sim-eval (seeds
 1000-1099): their cap xy, cap orientation (open / closed side up), mug xy and handle
@@ -13,7 +13,7 @@ yaw, read from any sim-eval run's trials.jsonl. One env per stage, all at once.
 
 THE GRADING is sim-eval's: success = the twin's cap_in_mug held 1 s, within 45 s. The
 teacher's own criterion (the cap in the mug AND the arm back within 0.3 rad of rest) is
-reported alongside, as `home`. Failures get a cause: the mug tipped or the cap lost
+reported alongside, as `home`; `kept` is a cap still in the mug at the timeout. Failures get a cause: the mug tipped or the cap lost
 (the task's terminations), else never picked up (never 2 cm off the table), still
 holding at the timeout, or other.
 
@@ -41,7 +41,6 @@ from mjlab.tasks.manipulation.config.so101 import cap_to_mug_mdp as m
 from mjlab.tasks.registry import load_rl_cfg, load_runner_cls
 
 TASK = "Mjlab-CapToMug-So101-Twin"
-FPS = 30
 
 
 def load_stages(path: Path) -> list[dict]:
@@ -78,35 +77,9 @@ def place(env: ManagerBasedRlEnv, stages: list[dict]) -> None:
   env.scene.update(0.0)
 
 
-def main() -> int:
-  p = argparse.ArgumentParser(
-    description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-  )
-  p.add_argument("--checkpoint", required=True, type=Path)
-  p.add_argument(
-    "--stages", required=True, type=Path, help="a sim-eval run's trials.jsonl"
-  )
-  p.add_argument("--out", required=True, type=Path)
-  p.add_argument("--timeout", type=float, default=45.0)
-  p.add_argument("--settle", type=float, default=1.0)
-  p.add_argument("--device", default="cuda:0")
-  a = p.parse_args()
-
-  stages = load_stages(a.stages)
-  n = len(stages)
-  env_cfg = cfgs.so101_cap_to_mug_env_cfg(play=True, num_envs=n)
-  env_cfg.episode_length_s = a.timeout + 5.0  # our own timeout decides, not the task's
-  env = ManagerBasedRlEnv(cfg=env_cfg, device=a.device)
-  agent_cfg = load_rl_cfg(TASK)
-  vec = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
-  runner_cls = load_runner_cls(TASK)
-  assert runner_cls is not None
-  runner = runner_cls(vec, asdict(agent_cfg), device=a.device)
-  runner.load(
-    str(a.checkpoint), load_cfg={"actor": True}, strict=True, map_location=a.device
-  )
-  policy = runner.get_inference_policy(device=a.device)
-
+def grade(vec: RslRlVecEnvWrapper, policy, stages: list[dict], a) -> list[dict]:
+  """One attempt of `policy` (observations -> actions) at each stage, a row for each."""
+  env, n, fps = vec.unwrapped, len(stages), round(1 / vec.unwrapped.step_dt)
   vec.reset()
   place(env, stages)
   obs = vec.get_observations()
@@ -120,7 +93,7 @@ def main() -> int:
   max_lift = torch.zeros(n, device=dev)
   cause = [""] * n
   t_end = torch.full((n,), a.timeout, device=dev)
-  steps, settle = int(a.timeout * FPS), int(a.settle * FPS)
+  steps, settle = int(a.timeout * fps), int(a.settle * fps)
   lat: list[float] = []  # the policy's own forward time, one batched call per step
   with torch.inference_mode():
     for k in range(steps):
@@ -130,11 +103,11 @@ def main() -> int:
       torch.cuda.synchronize()
       lat.append(time.perf_counter() - t0)
       obs, _, dones, _ = vec.step(act)
-      t = (k + 1) / FPS
+      t = (k + 1) / fps
       inside = m.cap_in_mug(env)
       in_run = torch.where(inside & active, in_run + 1, torch.zeros_like(in_run))
       new = active & ~success & (in_run >= settle)
-      t_succ[new] = t - settle / FPS
+      t_succ[new] = t - settle / fps
       success |= new
       home |= success & active & (m.arm_to_rest(env) < 0.3)
       max_lift = torch.where(
@@ -158,8 +131,8 @@ def main() -> int:
       if not active.any():
         break
     held = m.fingers_on_cap(env).all(dim=-1)
+    kept = success & active & inside  # the policy did not undo it in the time left
 
-  a.out.mkdir(parents=True, exist_ok=True)
   lat_ms = round(1000 * sorted(lat)[len(lat) // 2], 3)  # median, for all envs at once
   rows = []
   for i, s in enumerate(stages):
@@ -189,28 +162,34 @@ def main() -> int:
         "mug_xy": s["mug_xy"],
         "handle_yaw_deg": s["handle_yaw_deg"],
         "home": bool(home[i]),
+        "kept": bool(kept[i]),
         "max_lift_cm": round(100 * float(max_lift[i]), 1),
         "latency_ms_mean": lat_ms,
       }
     )
+  return rows
+
+
+def report(rows: list[dict], a, **run) -> None:
+  """Write a sim-eval run directory to a.out, and print the score. run: more about it."""
+  n = len(rows)
+  a.out.mkdir(parents=True, exist_ok=True)
   (a.out / "trials.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
   run = {
     "policy": str(a.checkpoint),
-    "task": TASK,
     "episodes": n,
-    "seed": stages[0]["seed"],
+    "seed": rows[0]["seed"],
     "timeout": a.timeout,
     "settle": a.settle,
     "where": "mjlab",
-    "stages_from": str(a.stages),
-    "dt": env_cfg.sim.mujoco.timestep,
-    "decimation": env_cfg.decimation,
+    **run,
   }
   (a.out / "run.json").write_text(json.dumps(run, indent=2))
   k = sum(r["success"] for r in rows)
   print(
     f"\nsuccess {k}/{n} (cap in the mug for {a.settle:.0f} s within {a.timeout:.0f} s); "
-    f"of those, back home: {sum(r['home'] for r in rows)}"
+    f"of those, back home: {sum(r['home'] for r in rows)}, "
+    f"still in at the end: {sum(r['kept'] for r in rows)}"
   )
   for up in ("closed", "open"):
     sub = [r for r in rows if r["cap_up"] == up]
@@ -225,8 +204,49 @@ def main() -> int:
     print(
       f"  time to success: median {ts[len(ts) // 2]:.1f} s, range {ts[0]:.1f}-{ts[-1]:.1f} s"
     )
+  lat_ms = rows[0]["latency_ms_mean"]
   print(f"  policy forward: median {lat_ms} ms per batched call ({n} envs)")
   print(f"wrote {a.out}/trials.jsonl and run.json")
+
+
+def main() -> int:
+  p = argparse.ArgumentParser(
+    description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+  )
+  p.add_argument("--checkpoint", required=True, type=Path)
+  p.add_argument(
+    "--stages", required=True, type=Path, help="a sim-eval run's trials.jsonl"
+  )
+  p.add_argument("--out", required=True, type=Path)
+  p.add_argument("--timeout", type=float, default=45.0)
+  p.add_argument("--settle", type=float, default=1.0)
+  p.add_argument("--device", default="cuda:0")
+  a = p.parse_args()
+
+  stages = load_stages(a.stages)
+  n = len(stages)
+  env_cfg = cfgs.so101_cap_to_mug_env_cfg(play=True, num_envs=n)
+  env_cfg.episode_length_s = a.timeout + 5.0  # our own timeout decides, not the task's
+  env = ManagerBasedRlEnv(cfg=env_cfg, device=a.device)
+  agent_cfg = load_rl_cfg(TASK)
+  vec = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+  runner_cls = load_runner_cls(TASK)
+  assert runner_cls is not None
+  runner = runner_cls(vec, asdict(agent_cfg), device=a.device)
+  runner.load(
+    str(a.checkpoint), load_cfg={"actor": True}, strict=True, map_location=a.device
+  )
+  policy = runner.get_inference_policy(device=a.device)
+
+  rows = grade(vec, policy, stages, a)
+  report(
+    rows,
+    a,
+    task=TASK,
+    stages_from=str(a.stages),
+    dt=env_cfg.sim.mujoco.timestep,
+    decimation=env_cfg.decimation,
+  )
   return 0
 
 

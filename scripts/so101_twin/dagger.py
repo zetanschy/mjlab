@@ -102,6 +102,13 @@ def load_teacher(vec: RslRlVecEnvWrapper, checkpoint: Path, device: str):
   return runner.alg.actor.eval()
 
 
+def sane(obs):
+  """The observations, with numbers a network can take (the largest are ~10). After 9M
+  decisions one was not finite, just after the env had reset a broken simulation, and the
+  teacher's noise stopped the run. How it got past that reset is not known."""
+  return obs.apply(lambda x: x.nan_to_num().clamp(-100, 100))
+
+
 def where_they_are(env: ManagerBasedRlEnv) -> torch.Tensor:
   """(envs, 9) dm: the cap and the cup's rim from the arm's base, as the front camera sees
   them, and the cap from the gripper, as the grip camera does."""
@@ -111,7 +118,8 @@ def where_they_are(env: ManagerBasedRlEnv) -> torch.Tensor:
   seen = quat_apply_inverse(
     robot.data.body_link_quat_w[:, k], cap - robot.data.body_link_pos_w[:, k]
   )
-  return 10 * torch.cat([cap - base, m.rim_centre_w(env) - base, seen], dim=-1)
+  where = 10 * torch.cat([cap - base, m.rim_centre_w(env) - base, seen], dim=-1)
+  return where.nan_to_num().clamp(-10, 10)  # 1 m: see sane
 
 
 # --- the pictures ---------------------------------------------------------------------
@@ -426,6 +434,7 @@ def main() -> int:
       sheet(images, a.out / "samples.png")
 
     with torch.no_grad():
+      obs = sane(obs)
       teacher(obs, stochastic_output=True)  # sets its mean and its noise here
       label, std = (
         teacher.output_mean.clamp(-LIMIT, LIMIT),
