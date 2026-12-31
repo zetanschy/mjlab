@@ -1,7 +1,8 @@
 """The camera student's own rules in scripts/so101_twin/dagger.py: an episode ends a while
-after the cap was let go in the cup, and only if it is still there; and a broken simulation's
-numbers reach no network."""
+after the cap was let go in the cup, and only if it is still there; a broken simulation's
+numbers reach no network; and a robot gets the student that was trained."""
 
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,3 +38,23 @@ def test_broken_numbers_reach_no_network():
   bad = torch.tensor([[float("nan"), float("inf"), 1e30]])
   obs = TensorDict({"actor": torch.cat([good, bad])}, batch_size=2)
   assert dagger.sane(obs)["actor"].tolist() == [good[0].tolist(), [0.0, 100.0, 100.0]]
+
+
+def test_a_robot_gets_the_same_student(tmp_path):
+  student = dagger.Student().eval()
+  torch.save({"model": student.state_dict()}, tmp_path / "student.pt")
+  extra = {"contract.json": ""}
+  ts = torch.jit.load(dagger.export(tmp_path / "student.pt"), _extra_files=extra)
+  c = json.loads(extra["contract.json"])
+  images = [
+    torch.randint(255, (1, h, w, 3), dtype=torch.uint8)
+    for w, h in dagger.SIZES.values()
+  ]
+  from_rest, last = torch.randn(1, 6), torch.tensor([[0.5, -1.0, 9.0, -9.0, 0.0, 2.0]])
+  seen = dagger.own_senses({"actor": torch.cat([from_rest, last], dim=-1)})
+  with torch.no_grad():
+    ours = student(*images, seen)
+    theirs = ts(*images, from_rest + torch.tensor(c["rest"]), last)
+  torch.testing.assert_close(ours, theirs, atol=1e-5, rtol=1e-4)
+  assert (c["fps"], c["frames"], c["last_action"]) == (30, 3, True)
+  assert [round(3 * s, 6) for s in c["scale"][:5]] == [0.05] * 5

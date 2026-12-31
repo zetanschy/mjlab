@@ -100,9 +100,10 @@ def shift(x: torch.Tensor, pad: int = SHIFT) -> torch.Tensor:
   return x[torch.arange(b, device=x.device)[:, None, None], r[:, :, None], c[:, None]]
 
 
-def contract() -> dict:
-  """What a robot needs to run the student as it ran in the env, all from the twin and
-  the task config (see the module docstring)."""
+def contract(sizes=CAMS, scale=cfgs.ACTION_SCALE, **more) -> dict:
+  """What a robot needs to run a student as it ran in the env, all from the twin and the
+  task config (see the module docstring). dagger.py's has its own sizes and scale, and
+  `more` (scripts/openpi/student_policy.py)."""
   t, sc = twin.twin(), twin.scene()
   joints = list(t.units.URDF_JOINTS)
   mj = twin.robot_spec(cameras=(), look=False).compile()
@@ -112,7 +113,7 @@ def contract() -> dict:
     limits[i] = [max(limits[i][0], lo), min(limits[i][1], hi)]
   u = sc.units()
   cams = {}
-  for c, (w, h) in CAMS.items():
+  for c, (w, h) in sizes.items():
     cam = sc.camera(c)
     cams[c] = {
       "width": cam.width,
@@ -125,7 +126,7 @@ def contract() -> dict:
     "fps": 30,
     "joints_urdf": joints,
     "joints_lerobot": list(t.units.LEROBOT_JOINTS),
-    "scale": [cfgs.ACTION_SCALE[j] for j in joints],
+    "scale": [scale[j] for j in joints],
     "clip": [list(cfgs.ACTION_CLIP[j]) for j in joints],
     "limits": limits,
     "rest": [m.rest_joint_pos()[j] for j in joints],
@@ -135,6 +136,7 @@ def contract() -> dict:
       "grip_b_deg_per_pct": u.grip_b_deg_per_pct,
     },
     "cameras": cams,
+    **more,
   }
 
 

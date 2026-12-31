@@ -20,6 +20,9 @@ WHAT VARIES (--plain: nothing): the bench of -Sgs-Dr, one per env; per episode t
 colours and the camera mounts (live/dr.py); per picture the zoom, exposure, colour balance,
 blur and noise (augment).
 
+ON A ROBOT: the run ends by writing student.ts (export), which ./robot sim-eval and the web UI
+load. eval_student.py scores the .pt here.
+
 AFTER THE DROP the label is to hold still, and the episode goes on for HOLD decisions. The
 teacher never learned what to do there; the student has to stop, or it tips the cup.
 """
@@ -41,6 +44,7 @@ import torch.nn.functional as F
 import wandb
 from collect import TwinRenderer, local_qpos
 from PIL import Image
+from student import contract
 from torch import nn
 
 from mjlab.envs import ManagerBasedRlEnv
@@ -313,6 +317,36 @@ def own_senses(obs) -> torch.Tensor:
   return torch.cat([a[:, :6], a[:, -6:].clamp(-LIMIT, LIMIT)], dim=-1)
 
 
+class OnRobot(nn.Module):
+  """The student as a robot calls it (scripts/openpi/student_policy.py): with the joints'
+  angles (rad) and its last action, which own_senses has from the env."""
+
+  def __init__(self, student: Student, rest: list[float]) -> None:
+    super().__init__()
+    self.student = student
+    self.register_buffer("rest", torch.tensor(rest))
+
+  def forward(
+    self, front: torch.Tensor, grip: torch.Tensor, q: torch.Tensor, last: torch.Tensor
+  ) -> torch.Tensor:
+    joints = torch.cat([q - self.rest, last.clamp(-LIMIT, LIMIT)], dim=-1)
+    return self.student(front, grip, joints)
+
+
+def export(checkpoint: Path) -> Path:
+  """<checkpoint>.ts: the student for a robot's CPU, with its contract.json inside."""
+  student = Student()
+  student.load_state_dict(torch.load(checkpoint, map_location="cpu")["model"])
+  action = student_env_cfg(1).actions["joint_pos"]
+  c = contract(SIZES, action.scale, frames=action.frames, last_action=True)
+  images = [torch.zeros(1, h, w, 3, dtype=torch.uint8) for w, h in SIZES.values()]
+  example = (*images, torch.zeros(1, 6), torch.zeros(1, 6))
+  ts = torch.jit.trace(OnRobot(student, c["rest"]).eval(), example)
+  out = checkpoint.with_suffix(".ts")
+  torch.jit.save(ts, str(out), _extra_files={"contract.json": json.dumps(c)})
+  return out
+
+
 # --- training -------------------------------------------------------------------------
 
 
@@ -497,6 +531,7 @@ def main() -> int:
       state = {k: v.state_dict() for k, v in state.items()} | {"iteration": it + 1}
       torch.save(state, a.out / "student.tmp")
       (a.out / "student.tmp").rename(a.out / "student.pt")
+  print(f"wrote {export(a.out / 'student.pt')}")
   return 0
 
 
