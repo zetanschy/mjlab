@@ -28,6 +28,9 @@ Added
   no person's demonstration. They are kept if they stay put for 1 s.
   ``scripts/so101_twin/make_starts.py`` saves a bank of them and a picture.
   ``IntegratedJointPositionAction`` can now start from any pose's servo targets.
+- ``scripts/so101_twin/dagger.py``: the two-camera cap-to-cup student, trained by DAgger from
+  the point-cloud teacher while the pictures are drawn in the live twin's look by worker
+  processes that share ``collect.py``'s renderer. The bench, the look and the pictures vary.
 - ``Mjlab-CapToMug-So101-Twin-Sgs``: the cap-to-mug task trained as SGS does. One success
   reward, episodes that start from that bank, more often from the states that succeed about
   half the time, and decisions at 10 Hz, each sent to the servos as three 30 Hz targets

@@ -48,6 +48,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 import torch
+from PIL import Image
 
 from mjlab.asset_zoo.robots.so_arm101 import twin
 from mjlab.envs import ManagerBasedRlEnv
@@ -92,7 +93,8 @@ class TwinRenderer:
   twin's live/dr.py visual randomization, applied as its Randomizer.apply applies it
   (the names differ here: mjlab prefixes them by entity)."""
 
-  def __init__(self, cfg, nq: int) -> None:
+  def __init__(self, cfg, nq: int, sizes: dict = CAMS, ss: int = SS) -> None:
+    self.sizes, self.ss = sizes, ss
     sc = copy.deepcopy(cfg.scene)
     f = sc.entities["robot"].spec_fn
     sc.entities["robot"].spec_fn = functools.partial(
@@ -109,7 +111,7 @@ class TwinRenderer:
     m = self.model = scene.compile()
     assert m.nq == nq, f"render model nq {m.nq} != the env's {nq}"
     self.data = mujoco.MjData(m)
-    self.r = {c: mujoco.Renderer(m, h * SS, w * SS) for c, (w, h) in CAMS.items()}
+    self.r = {c: mujoco.Renderer(m, h * ss, w * ss) for c, (w, h) in sizes.items()}
     self.dr = _twin_dr()
     self.key = m.light("robot/key").id
     self.mat = m.material("robot/look_table").id
@@ -123,7 +125,7 @@ class TwinRenderer:
       and m.geom_bodyid[i] != m.body("cap0/cap0").id
       and np.allclose(m.geom_rgba[i, :3], printed, atol=1e-3)
     ]
-    self.cams = {c: m.camera(f"robot/{c}").id for c in CAMS}
+    self.cams = {c: m.camera(f"robot/{c}").id for c in sizes}
     self.nom = {
       k: getattr(m, k).copy()
       for k in (
@@ -137,11 +139,14 @@ class TwinRenderer:
     }
     self.ambient = m.vis.headlight.ambient.copy()
 
-  def randomize(self, rng: np.random.Generator) -> dict:
+  def draw(self, rng: np.random.Generator) -> dict:
+    return self.dr.draw("visual", rng)["visual"]
+
+  def look(self, v: dict) -> None:
+    """The scene as the draw `v` has it."""
     m, n, d = self.model, self.nom, self.dr
-    for k, v in n.items():
-      getattr(m, k)[:] = v
-    v = d.draw("visual", rng)["visual"]
+    for k, x in n.items():
+      getattr(m, k)[:] = x
     m.light_diffuse[self.key] = np.clip(
       n["light_diffuse"][self.key]
       * v["light_gain"]
@@ -166,22 +171,36 @@ class TwinRenderer:
     for c, cid in self.cams.items():
       m.cam_pos[cid] = n["cam_pos"][cid] + np.asarray(v[f"{c}_cam_mm"]) / 1000
       m.cam_quat[cid] = d._quat_mul(n["cam_quat"][cid], d._small_rot(v[f"{c}_cam_deg"]))
-    return v
+
+  def frame(self, qpos: np.ndarray, out: dict[str, np.ndarray]) -> None:
+    """One local qpos, seen by every camera, into out[camera] (h, w, 3) uint8."""
+    self.data.qpos[:] = qpos
+    mujoco.mj_kinematics(self.model, self.data)
+    mujoco.mj_camlight(self.model, self.data)
+    for c, r in self.r.items():
+      r.update_scene(self.data, camera=self.cams[c])
+      out[c][:] = Image.fromarray(r.render()).reduce(self.ss)
 
   def episode(self, qpos: np.ndarray, rng: np.random.Generator) -> dict:
     """front, grip (L, h, w, 3) uint8 for an episode's (L, nq) local qpos; the draw."""
-    v = self.randomize(rng)
-    out = {c: np.empty((len(qpos), h, w, 3), np.uint8) for c, (w, h) in CAMS.items()}
+    v = self.draw(rng)
+    self.look(v)
+    out = {
+      c: np.empty((len(qpos), h, w, 3), np.uint8) for c, (w, h) in self.sizes.items()
+    }
     for k, q in enumerate(qpos):
-      self.data.qpos[:] = q
-      mujoco.mj_kinematics(self.model, self.data)
-      mujoco.mj_camlight(self.model, self.data)
-      for c, (w, h) in CAMS.items():
-        r = self.r[c]
-        r.update_scene(self.data, camera=self.cams[c])
-        img = r.render().reshape(h, SS, w, SS, 3).mean((1, 3))
-        out[c][k] = np.round(img).astype(np.uint8)
+      self.frame(q, {c: x[k] for c, x in out.items()})
     return {**out, "visual": v}
+
+
+def local_qpos(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """(envs, nq): every env's state with the cap's and the mug's positions relative to it."""
+  mj, qpos = env.sim.mj_model, env.sim.data.qpos.clone()
+  for j in range(mj.njnt):
+    if mj.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE:
+      a = int(mj.jnt_qposadr[j])
+      qpos[:, a : a + 3] -= env.scene.env_origins
+  return qpos
 
 
 def episode_meta(env: ManagerBasedRlEnv, ids: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -244,12 +263,6 @@ def main() -> int:
   assert isinstance(act_term, m.IntegratedJointPositionAction)
   robot = env.scene[m.ROBOT]
   mj = env.sim.mj_model
-  free = [  # the free joints' xyz: cap and mug positions, made relative to their env
-    int(mj.jnt_qposadr[j]) + k
-    for j in range(mj.njnt)
-    if mj.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE
-    for k in range(3)
-  ]
   renderer = TwinRenderer(env_cfg(1), mj.nq)
 
   T = int(EPISODE_S * FPS) + 2
@@ -294,9 +307,7 @@ def main() -> int:
       clean = policy(obs)
       act = clean + noise[:, None] * torch.randn_like(clean)
       ti = torch.clamp(t, max=T - 1)
-      qpos = env.sim.data.qpos.clone()
-      qpos[:, free] -= env.scene.env_origins.repeat(1, len(free) // 3)
-      buf["qpos"][rows, ti] = qpos
+      buf["qpos"][rows, ti] = local_qpos(env)
       buf["joint_pos"][rows, ti] = robot.data.joint_pos[:, :6]
       buf["joint_vel"][rows, ti] = robot.data.joint_vel[:, :6]
       # The critic's: the full noise-free state for either teacher.
