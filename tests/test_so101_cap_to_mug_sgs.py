@@ -3,6 +3,7 @@
 
 import ast
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -93,44 +94,62 @@ def test_three_30_hz_steps_are_one_10_hz_step() -> None:
   slow.close()
 
 
+def test_in_the_first_stage_each_start_is_judged_on_its_own_part(monkeypatch) -> None:
+  bank = SimpleNamespace(tags=torch.tensor([1, 0]), tag_names=["home", "goal"])
+  starts = SimpleNamespace(func=SimpleNamespace(bank=bank, slots=torch.arange(2)))
+  env = SimpleNamespace(event_manager=SimpleNamespace(get_term_cfg=lambda name: starts))
+  # the cap is in the cup in both, and the arm of neither is home
+  monkeypatch.setattr(resets.m, "solved", lambda env: torch.tensor([True, True]))
+  monkeypatch.setattr(resets.m, "finished", lambda env: torch.tensor([False, False]))
+  assert resets.part_done(env).tolist() == [True, False]
+  func = {
+    by_part: cfgs.so101_cap_to_mug_sgs_env_cfg(by_part=by_part).terminations["success"]
+    for by_part in (True, False)
+  }
+  assert func[True].func is resets.part_done and func[False].func is m.finished
+
+
 def test_success_pays_and_is_credited_to_the_state_it_started_from(tmp_path) -> None:
-  """Two starts, and a policy that only opens the jaw: it solves the one over the mug and
-  runs out of time in the other."""
+  """Two starts, the cap in the cup in one, and a policy that only turns the base home: it
+  finishes that one and runs out of time in the other."""
   env = make_env(cfgs.so101_cap_to_mug_env_cfg(play=True, num_envs=N))
   at_rest = resets.read_states(env)[:1]
-  over_mug, _ = resets.settled(env, "goal")
-  start = over_mug[torch.arange(N, device=env.device) % len(over_mug)]
-  open_jaw = torch.zeros(N, 6, device=env.device)
-  open_jaw[:, 5] = 0.5
-  resets.hold(env, start, 1)
-  for _ in range(30):
-    env.step(open_jaw)
-  best = start[m.solved(env)][:1]
-  assert len(best) == 1
+  turned = at_rest[:, :7].clone()
+  turned[:, 0] += 0.6
+  floor = twin.mug_dims()["floor"] + m.constants()["cap_h"] / 2 + 0.001
+  xy = turned.new_tensor([[0.0, -0.30]])
+  cap = resets._cap_pose(
+    resets._on_table(xy, xy.new_tensor([floor])), turned.new_tensor([[1.0, 0, 0, 0]])
+  )
+  done = torch.cat([turned, turned[:, :6], cap, resets._mug_pose(xy)], -1)
+  resets.hold(env, done.expand(N, -1), 15)
+  assert m.solved(env).all() and not m.finished(env).any()
+  turn = torch.zeros(N, 6, device=env.device)
+  turn[:, 0] = -1.0
   env.close()
 
-  save_bank(tmp_path / "b.pt", torch.cat([best, at_rest]), [0, 1])
+  save_bank(tmp_path / "b.pt", torch.cat([done, at_rest]), [0, 1])
   cfg = cfgs.so101_cap_to_mug_sgs_env_cfg(num_envs=N)
   cfg.events["start"].params["bank"] = str(tmp_path / "b.pt")
   cfg.episode_length_s = 2.0
   env = make_env(cfg)
   sampler = env.event_manager.get_term_cfg("start").func
   arm_ids = env.scene[m.ROBOT].find_joints(cfgs.ARM)[0]
-  won, last = {0: 0, 1: 0}, torch.zeros_like(open_jaw)
+  won, last = {0: 0, 1: 0}, torch.zeros_like(turn)
   for _ in range(45):
     slots = sampler.slots.clone()
-    _, reward, _, _, _ = env.step(open_jaw)
+    _, reward, _, _, _ = env.step(turn)
     success = env.termination_manager.get_term("success")
     for s in won:
       won[s] += int((success & (slots == s)).sum())
     # by hand, where no reset has touched the state since
     vel = env.scene[m.ROBOT].data.joint_vel[:, arm_ids]
-    penalty = 1e-5 * open_jaw.square().sum(1) + 1e-4 * (open_jaw - last).square().sum(1)
+    penalty = 1e-5 * turn.square().sum(1) + 1e-4 * (turn - last).square().sum(1)
     by_hand = -0.1 * (penalty + 1e-4 * vel.square().sum(1))
     same = ~env.reset_buf
     assert torch.allclose(reward[same], by_hand[same], atol=1e-5)
     assert (reward[success] > 9.9).all()  # 100 x the 0.1 s step
-    last = torch.where(env.reset_buf[:, None], 0.0, open_jaw)
+    last = torch.where(env.reset_buf[:, None], 0.0, turn)
   assert won[0] > 0 and won[1] == 0
   assert sampler.success_rate[0] > 0.8 and sampler.success_rate[1] == 0
   env.close()

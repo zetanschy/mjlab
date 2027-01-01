@@ -23,24 +23,27 @@ Added
   (``mjlab.rl.pointnet``), instead of their poses. ``collect.py --task`` collects from
   either teacher, and ``student.py --clip-labels`` learns the step an action executes.
 - Start states for the cap-to-mug task (``cap_to_mug_resets.py``), OmniReset's four families
-  (the cap over the mug, held in the air, at the gripper, or anywhere) and moments of a
-  script that does the task with mjlab's differential IK, as the fast port's. No policy and
-  no person's demonstration. They are kept if they stay put for 1 s.
+  (the cap over the mug, held in the air, at the gripper, or anywhere), the way home once
+  the cap is in the mug, and moments of a script that does the task with mjlab's differential IK, as the fast port's. No policy and
+  no person's demonstration. They are kept if they stay put for 1 s. The cap and the mug go
+  wherever the arm reaches in the front camera's view, also side by side or under the arm.
   ``scripts/so101_twin/make_starts.py`` saves a bank of them and a picture.
   ``IntegratedJointPositionAction`` can now start from any pose's servo targets.
 - ``scripts/so101_twin/dagger.py``: the two-camera cap-to-cup student, trained by DAgger from
   the point-cloud teacher while the pictures are drawn in the live twin's look by worker
   processes that share ``collect.py``'s renderer. The bench, the look and the pictures vary:
   ``looks.py`` gives the table, the arm, the cap and the cup random textures and colours, and
-  the arm cables, and each camera is up to 3 frames late.
-  ``eval_student.py`` scores it on the benchmark's stages with ``eval_teacher.py``'s grading.
+  the arm cables and the grip camera a light, and each camera is up to 3 frames late.
+  ``--past 30`` gives the student 3 s of memory: what its eyes and joints told it, read by
+  a GRU. ``eval_student.py`` scores it on the benchmark's stages with ``eval_teacher.py``'s grading.
   A run ends by writing the ``.ts`` that agent_101's live twin and real arm load.
 - ``Mjlab-CapToMug-So101-Twin-Sgs``: the cap-to-mug task trained as SGS does. One success
-  reward, episodes that start from that bank, more often from the states that succeed about
+  reward, for the cap in the mug and the arm back at rest, episodes that start from that bank, more often from the states that succeed about
   half the time, and decisions at 10 Hz, each sent to the servos as three 30 Hz targets
   (``IntegratedJointPositionActionCfg.frames``); an action of 1 is 0.05 rad per decision.
   ``-Sgs-Fast`` is the same task at 1/600 s physics steps instead of 1/900, 1.4x as fast,
-  for the first stage of a run.
+  for the first stage of a run. There the way home is learned beside the rest: an episode
+  succeeds at home only if it started with the cap in the mug.
   ``-Sgs-Dr``, for the last, gives every env its own bench: the servos' identified numbers
   +-20%, the gripper's stiffness and damping x0.5 to x2, encoder errors, the weights of the
   cap and the cup, and the surfaces' friction.

@@ -4,6 +4,8 @@ OmniReset (arXiv 2603.15789, Table 2) gives every surface a random texture or a 
 Here each thing keeps its measured look half of the time and gets a random one the other half:
   table   its own print, brighter, darker or tinted; or one of TEXTURES random ones; its gloss
   arm     from white to cream; or any colour. The black servos, from black to grey
+  grip camera  its box and holder from black to white, and often a small light on its back:
+         the real one has one, and it alone moved the cap 4 cm in what student2 saw
   cables  up to CABLES loops of any colour on the upper and lower arm. The real arm has them,
           the twin does not
   cap, cup   any teal, any red, the cup's inside from grey to white
@@ -75,9 +77,13 @@ class LooksRenderer(TwinRenderer):
       for i in range(m.ngeom)
       if m.geom(i).name == "" and np.allclose(m.geom_rgba[i, :3], 0.05, atol=1e-3)
     ]
+    self.box, self.holder = (
+      m.geom(f"robot/{k}_visual").id for k in ("kwc500", "klip_support")
+    )
     for k in ("geom_matid", "mat_specular", "mat_shininess", "mat_texrepeat"):
       self.nom[k] = getattr(m, k).copy()
     self.cables: list[dict] = []
+    self.lamp: dict | None = None
 
   def draw(self, rng: np.random.Generator) -> dict:
     v = super().draw(rng)
@@ -93,6 +99,14 @@ class LooksRenderer(TwinRenderer):
       v["cap_rgb"] = _hsv(rng, (0.45, 0.54), (0.25, 0.95), (0.35, 0.95))
       v["cup_rgb"] = _hsv(rng, (-0.03, 0.04), (0.6, 1.0), (0.3, 0.95))
     v["liner_rgb"] = _hsv(rng, (0, 1), (0.0, 0.1), (0.5, 1.3))
+    v["box_rgb"], v["holder_rgb"] = ([rng.uniform(0.0, x)] * 3 for x in (0.5, 0.9))
+    v["lamp"] = None
+    if rng.random() < 0.7:
+      v["lamp"] = {  # behind the lens, in the camera's own frame
+        "at": [*rng.uniform(-0.012, 0.012, 2), rng.uniform(0.012, 0.03)],
+        "radius": rng.uniform(0.001, 0.004),
+        "rgb": _hsv(rng, (0, 1), (0.0, 0.6), (0.5, 1.0)),
+      }
     v["cables"] = [
       {
         "link": int(rng.integers(len(LINKS))),
@@ -118,11 +132,22 @@ class LooksRenderer(TwinRenderer):
       v["servo_rgb"],
     )
     m.geom_rgba[self.liner, :3] = v["liner_rgb"]
+    m.geom_rgba[self.box, :3] = v["box_rgb"]
+    m.geom_rgba[self.holder, :3] = v["holder_rgb"]
     if "cup_rgb" in v:
       m.geom_rgba[self.mug, :3] = v["cup_rgb"]
-    self.cables = v["cables"]
+    self.cables, self.lamp = v["cables"], v["lamp"]
 
   def decorate(self, scene: mujoco.MjvScene) -> None:
+    if self.lamp:
+      cam, g = self.cams["grip"], scene.geoms[scene.ngeom]
+      at = self.data.cam_xmat[cam].reshape(3, 3) @ self.lamp["at"]
+      size = np.full(3, self.lamp["radius"])
+      rgba = np.array([*self.lamp["rgb"], 1.0], np.float32)
+      at, sphere = at + self.data.cam_xpos[cam], mujoco.mjtGeom.mjGEOM_SPHERE
+      mujoco.mjv_initGeom(g, sphere, size, at, np.eye(3).ravel(), rgba)
+      g.emission = 1.0
+      scene.ngeom += 1
     for c in self.cables:
       body = self.links[c["link"]]
       r, p = self.data.xmat[body].reshape(3, 3), self.data.xpos[body]

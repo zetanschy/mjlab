@@ -11,7 +11,9 @@ student trains on while the next pictures are drawn.
 
 THE STUDENT sees what the arm has: the front and grip pictures, the joint readings and its own
 last action. One ResNet-18 per camera, from ImageNet's weights, then an MLP. While training,
-it must also tell from the pictures alone where the cap and the cup are.
+it must also tell from the pictures alone where the cap and the cup are. With --past 30 it
+remembers 3 s: what its eyes and joints told it at each decision, read by a GRU. On the real
+arm the cap was out of both cameras' sight for most of 3 of 20 trials.
 
 THE PICTURES are the live twin's look, by MuJoCo's own renderer (collect.TwinRenderer), in
 --workers processes: mujoco_warp's are flat, and a student of those scored 0/20 there.
@@ -23,8 +25,8 @@ picture the zoom, exposure, colour balance, blur and noise (augment).
 ON A ROBOT: the run ends by writing student.ts (export), which ./robot sim-eval and the web UI
 load. eval_student.py scores the .pt here.
 
-AFTER THE DROP the label is to hold still, and the episode goes on for HOLD decisions. The
-teacher never learned what to do there; the student has to stop, or it tips the cup.
+ONCE HOME, the cap in the cup, the label is to hold still, and the episode goes on for HOLD
+decisions. The teacher never learned what to do there; the student has to stop.
 """
 
 from __future__ import annotations
@@ -62,7 +64,7 @@ SIZES = {
   "grip": (160, 120),
 }  # (width, height); the cap is ~7 px wide
 SS = 2  # render supersampling
-HOLD = 15  # decisions (1.5 s) after the drop
+HOLD = 15  # decisions (1.5 s) at home, once done
 LIMIT = 2.0  # an action's speed limit: past it, every action is the same move
 LATE = (
   3.0  # frames: how old a picture can be. The real ones are 2.3 (front) and 1.4 (grip)
@@ -74,9 +76,9 @@ RESNET18 = "https://download.pytorch.org/models/resnet18-f37072fd.pth"
 # --- the task -------------------------------------------------------------------------
 
 
-class Dropped:
-  """Success: the cap was let go in the cup `hold` decisions ago and is still there.
-  `since`: decisions since the drop, 0 before it."""
+class Finished:
+  """Success: `hold` decisions ago the arm was home with the cap in the cup, and the cap is
+  still there. `since`: decisions since then, 0 before it."""
 
   def __init__(self, cfg: TerminationTermCfg, env: ManagerBasedRlEnv) -> None:
     del cfg
@@ -86,16 +88,16 @@ class Dropped:
     self.since[slice(None) if env_ids is None else env_ids] = 0
 
   def __call__(self, env: ManagerBasedRlEnv, hold: int) -> torch.Tensor:
-    self.since += (self.since > 0) | m.solved(env)
+    self.since += (self.since > 0) | m.finished(env)
     return (self.since > hold) & m.cap_in_mug(env)
 
 
 def student_env_cfg(num_envs: int, vary: bool = True, play: bool = False):
-  """The teacher's task with the episodes going on after the drop. Every start state is
+  """The teacher's task with the episodes going on once the arm is home. Every start state is
   equally likely: the sampler's preference for the hard ones is the teacher's."""
   cfg = cfgs.so101_cap_to_mug_sgs_env_cfg(num_envs=num_envs, vary=vary, play=play)
   cfg.rewards = {}
-  cfg.terminations["success"] = TerminationTermCfg(func=Dropped, params={"hold": HOLD})
+  cfg.terminations["success"] = TerminationTermCfg(func=Finished, params={"hold": HOLD})
   cfg.episode_length_s += HOLD / 10
   if not play:
     cfg.events["start"].params["uniform"] = 1.0
@@ -297,25 +299,58 @@ def mlp(*dims: int) -> nn.Sequential:
 
 
 class Student(nn.Module):
-  def __init__(self, out: int = 256) -> None:
+  """past: how many decisions it remembers."""
+
+  def __init__(self, past: int = 0, out: int = 256) -> None:
     super().__init__()
     self.eyes = nn.ModuleDict({c: Eye(w, h, out) for c, (w, h) in SIZES.items()})
-    self.head = mlp(out * len(SIZES) + 12, 512, 512, 512, 512, 6)
+    self.past, self.senses = past, out * len(SIZES) + 12
+    self.recall = nn.GRU(self.senses, out, batch_first=True) if past else None
+    self.head = mlp(self.senses + (out if past else 0), 512, 512, 512, 512, 6)
     self.locate = mlp(
       out * len(SIZES), 256, 128, 9
     )  # where_they_are, to train the eyes
 
-  def heads(
+  def sense(
     self, images: dict[str, torch.Tensor], joints: torch.Tensor
-  ) -> tuple[torch.Tensor, torch.Tensor]:
-    seen = torch.cat([self.eyes[c](images[c]) for c in SIZES], dim=-1)
-    return self.head(torch.cat([seen, joints], dim=-1)), self.locate(seen)
+  ) -> torch.Tensor:
+    """(B, senses): what it keeps of a decision, its eyes' numbers and `joints`."""
+    return torch.cat([*(self.eyes[c](images[c]) for c in SIZES), joints], dim=-1)
+
+  def heads(
+    self, images: dict[str, torch.Tensor], joints: torch.Tensor, past: torch.Tensor
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(actions, where_they_are, sense). past: its (B, past, senses) last ones, as
+    remember() keeps them."""
+    now = self.sense(images, joints)
+    x = now
+    if self.recall is not None:
+      line = torch.cat([past.float(), now[:, None].float()], dim=1)
+      x = torch.cat([now, self.recall(line)[1][0]], dim=-1)
+    return self.head(x), self.locate(now[:, :-12]), now
 
   def forward(
-    self, front: torch.Tensor, grip: torch.Tensor, joints: torch.Tensor
-  ) -> torch.Tensor:
-    """uint8 (B, H, W, 3) pictures and `joints` (B, 12) -> actions (B, 6)."""
-    return self.heads(to_float({"front": front, "grip": grip}), joints)[0]
+    self,
+    front: torch.Tensor,
+    grip: torch.Tensor,
+    joints: torch.Tensor,
+    past: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """uint8 (B, H, W, 3) pictures, `joints` (B, 12) and past -> actions (B, 6), sense."""
+    act, _, now = self.heads(to_float({"front": front, "grip": grip}), joints, past)
+    return act, now
+
+
+def remember(past: torch.Tensor, now: torch.Tensor) -> torch.Tensor:
+  """past with `now` as its latest, the oldest gone. An episode starts with zeros."""
+  return torch.cat([past, now[:, None].to(past.dtype)], dim=1)[:, 1:]
+
+
+def load_student(checkpoint: Path, device: str = "cpu") -> tuple[Student, dict]:
+  state = torch.load(checkpoint, map_location=device)
+  student = Student(state.get("past", 0)).to(device)
+  student.load_state_dict(state["model"])
+  return student.eval(), state
 
 
 def to_float(images: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -342,20 +377,26 @@ class OnRobot(nn.Module):
     self.register_buffer("rest", torch.tensor(rest))
 
   def forward(
-    self, front: torch.Tensor, grip: torch.Tensor, q: torch.Tensor, last: torch.Tensor
-  ) -> torch.Tensor:
+    self,
+    front: torch.Tensor,
+    grip: torch.Tensor,
+    q: torch.Tensor,
+    last: torch.Tensor,
+    past: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
     joints = torch.cat([q - self.rest, last.clamp(-LIMIT, LIMIT)], dim=-1)
-    return self.student(front, grip, joints)
+    act, now = self.student(front, grip, joints, past)
+    return act, remember(past, now)
 
 
 def export(checkpoint: Path) -> Path:
   """<checkpoint>.ts: the student for a robot's CPU, with its contract.json inside."""
-  student = Student()
-  student.load_state_dict(torch.load(checkpoint, map_location="cpu")["model"])
+  student = load_student(checkpoint)[0]
   action = student_env_cfg(1).actions["joint_pos"]
   c = contract(SIZES, action.scale, frames=action.frames, last_action=True)
+  c["past"] = [student.past, student.senses]
   images = [torch.zeros(1, h, w, 3, dtype=torch.uint8) for w, h in SIZES.values()]
-  example = (*images, torch.zeros(1, 6), torch.zeros(1, 6))
+  example = (*images, *torch.zeros(2, 1, 6), torch.zeros(1, *c["past"]))
   ts = torch.jit.trace(OnRobot(student, c["rest"]).eval(), example)
   out = checkpoint.with_suffix(".ts")
   torch.jit.save(ts, str(out), _extra_files={"contract.json": json.dumps(c)})
@@ -396,6 +437,9 @@ def main() -> int:
   p.add_argument(
     "--memory", type=int, default=32, help="decisions per env in the buffer"
   )
+  p.add_argument(
+    "--past", type=int, default=0, help="decisions the student remembers; 30: 3 s"
+  )
   p.add_argument("--lr", type=float, default=1e-4)
   p.add_argument("--plain", action="store_true", help="no variation, to test the code")
   p.add_argument("--resume", type=Path, help="a student.pt of a run that stopped")
@@ -413,7 +457,7 @@ def main() -> int:
   teacher = load_teacher(vec, a.teacher, dev)
   pictures = Pictures(env, a.workers, vary)
 
-  student = Student().to(dev, memory_format=torch.channels_last)
+  student = Student(a.past).to(dev, memory_format=torch.channels_last)
   weights = torch.hub.load_state_dict_from_url(RESNET18, map_location=dev)
   for eye in student.eyes.values():
     eye.trunk.load_state_dict({k: v for k, v in weights.items() if k[:2] != "fc"})
@@ -443,6 +487,12 @@ def main() -> int:
   }
   for k, d in (("joints", 12), ("label", 6), ("std", 6), ("where", 9)):
     buf[k] = torch.empty((a.memory, trained, d), device=dev)
+  past = torch.zeros((n, a.past, student.senses), dtype=torch.half, device=dev)
+  buf["past"] = torch.empty(
+    (a.memory, *past[apart:].shape), dtype=past.dtype, device=dev
+  )
+  rest = ("head.", "recall.")
+  steady = [p for k, p in student.named_parameters() if k.startswith(rest)]
 
   see, distort = torch.compile(student.heads), torch.compile(augment)
 
@@ -453,7 +503,7 @@ def main() -> int:
     if vary:
       images = {c: distort(x) for c, x in images.items()}
     with torch.autocast("cuda", torch.bfloat16):
-      act, where = see(images, b["joints"])
+      act, where, _ = see(images, b["joints"], b["past"])
     # UWLab's: an error counts by how sure the teacher is there
     acting = ((act.float() - b["label"]) / b["std"]).square().sum(-1).sqrt().mean()
     locating = F.mse_loss(where.float(), b["where"])
@@ -465,11 +515,11 @@ def main() -> int:
       fine = {k: bool(x.isfinite().all()) for k, x in b.items()}
       print(f"[skipped a step] {acting=} {locating=} finite: {fine}", flush=True)
       return {}
-    nn.utils.clip_grad_norm_(student.head.parameters(), 1.0)
+    nn.utils.clip_grad_norm_(steady, 1.0)
     opt.step()
     return {"loss/act": acting.detach(), "loss/locate": locating.detach()}
 
-  dropped = env.termination_manager.get_term_cfg("success").func
+  finished = env.termination_manager.get_term_cfg("success").func
   starts = env.event_manager.get_term_cfg("start").func
   families = starts.bank.tag_names
   won = {k: deque(maxlen=500) for k in (*pools, *(f"alone/{f}" for f in families))}
@@ -495,12 +545,13 @@ def main() -> int:
         teacher.output_mean.clamp(-LIMIT, LIMIT),
         teacher.output_std.clamp_min(0.1),
       )
-      over = dropped.since[:, None] > 0
+      over = finished.since[:, None] > 0
       label, std = torch.where(over, 0.0, label), torch.where(over, 0.5, std)
       joints, where = own_senses(obs), where_they_are(env)
+      past[new] = 0.0
       with torch.autocast("cuda", torch.bfloat16):
-        mine, guess = student.heads(
-          to_float({c: x[:half] for c, x in images.items()}), joints[:half]
+        mine, guess, _ = student.heads(
+          to_float({c: x[:half] for c, x in images.items()}), joints[:half], past[:half]
         )
       act = label.clone()
       act[:half] = mine.float()
@@ -512,8 +563,16 @@ def main() -> int:
         ("label", label),
         ("std", std),
         ("where", where),
+        ("past", past),
       ):
         buf[k][at] = x[apart:]
+      if a.past:  # it remembers pictures as varied as those it trains on
+        for some in torch.arange(n, device=dev).split(a.batch):
+          x = to_float({c: x[some] for c, x in images.items()})
+          x = {c: distort(v) for c, v in x.items()} if vary else x
+          with torch.autocast("cuda", torch.bfloat16):
+            now = student.sense(x, joints[some])
+          past[some] = remember(past[some], now)
       off = (
         (guess.float() - where[:half])[pools["alone"]]
         .view(-1, 3, 3)
@@ -551,7 +610,10 @@ def main() -> int:
       if not all(p.isfinite().all() for p in student.parameters()):
         raise RuntimeError("the student is NaN; student.pt is the last good one")
       state = {"model": student, "opt": opt, "sched": sched}
-      state = {k: v.state_dict() for k, v in state.items()} | {"iteration": it + 1}
+      state = {k: v.state_dict() for k, v in state.items()} | {
+        "iteration": it + 1,
+        "past": a.past,
+      }
       torch.save(state, a.out / "student.tmp")
       (a.out / "student.tmp").rename(a.out / "student.pt")
   print(f"wrote {export(a.out / 'student.pt')}")

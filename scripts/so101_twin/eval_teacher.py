@@ -109,7 +109,8 @@ def grade(vec: RslRlVecEnvWrapper, policy, stages: list[dict], a) -> list[dict]:
       new = active & ~success & (in_run >= settle)
       t_succ[new] = t - settle / fps
       success |= new
-      home |= success & active & (m.arm_to_rest(env) < 0.3)
+      # An env that ended is already reset, its arm at rest: a cup tipped on the way is no home.
+      home |= success & active & ~dones.bool() & (m.arm_to_rest(env) < 0.3)
       max_lift = torch.where(
         active, torch.maximum(max_lift, m.lift_height(env)), max_lift
       )

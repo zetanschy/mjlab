@@ -59,7 +59,7 @@ def test_a_state_comes_back_whole_and_a_reset_keeps_its_servo_targets(env) -> No
 
 
 @pytest.mark.parametrize("family", list(resets.PROPOSE))
-def test_a_kept_state_stays_put_and_is_not_solved(env, family: str) -> None:
+def test_a_kept_state_stays_put_and_is_not_finished(env, family: str) -> None:
   kept, met = resets.settled(env, family)
   assert len(kept) >= 4, met
   again = kept[torch.arange(N, device=env.device) % len(kept)]
@@ -67,12 +67,18 @@ def test_a_kept_state_stays_put_and_is_not_solved(env, family: str) -> None:
   ok = torch.stack(list(resets.check(env, family, again, still).values())).all(dim=0)
   # goal: a dozen distinct states, and a finger that brushes the cup fails one (9% do)
   assert ok.float().mean() > (0.6 if family == "goal" else 0.9)
-  assert not m.solved(env).any()
+  if family == "home":
+    assert m.solved(env).float().mean() > 0.9 and not m.finished(env).any()
+    assert (m.arm_to_rest(env) < 1.0).float().mean() > 0.03  # some are nearly home
+  else:
+    assert not m.solved(env).any()
   touching = m.fingers_on_cap(env).all(-1).float().mean()
   if family in ("goal", "held"):
     assert touching > 0.9
   if family in ("near", "scripted"):
-    assert 0.1 < touching < 0.9  # some closed on the cap, some still open
+    assert (
+      0 < touching < 0.9
+    )  # some closed on the cap (1 in 5 of near), some still open
 
 
 def test_letting_go_over_the_mug_solves_it(env) -> None:

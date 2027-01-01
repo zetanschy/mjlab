@@ -18,16 +18,16 @@ dagger = pytest.importorskip("dagger")
 looks = pytest.importorskip("looks")
 
 
-def test_an_episode_ends_a_while_after_the_drop(monkeypatch):
+def test_an_episode_ends_a_while_after_the_arm_is_home(monkeypatch):
   env = SimpleNamespace(num_envs=3, device="cpu")
-  # env 0 drops the cap at decision 2; env 1 too, but it comes out at 4; env 2 never does
-  now = {"solved": [False] * 3, "cap_in_mug": [False] * 3}
+  # env 0 is done at decision 2; env 1 too, but the cap comes out at 4; env 2 never is
+  now = {"finished": [False] * 3, "cap_in_mug": [False] * 3}
   for k in now:
     monkeypatch.setattr(dagger.m, k, lambda env, k=k: torch.tensor(now[k]))
-  term = dagger.Dropped(None, env)
+  term = dagger.Finished(None, env)
   ends = []
   for t in range(8):
-    now["solved"] = [t == 2, t == 2, False]
+    now["finished"] = [t == 2, t == 2, False]
     now["cap_in_mug"] = [t >= 2, 2 <= t < 4, False]
     ends.append(term(env, hold=3).tolist())
   assert [e[0] for e in ends] == [False] * 5 + [True] * 3
@@ -71,7 +71,9 @@ def test_every_part_of_a_look_changes_the_pictures():
     return out["front"].astype(int)
 
   one = r.draw(np.random.default_rng(1))
-  one.update(table=None, cables=[], table_gloss=[0.0, 0.0], cup_rgb=[0.6, 0.1, 0.1])
+  one.update(
+    table=None, cables=[], lamp=None, table_gloss=[0.0, 0.0], cup_rgb=[0.6, 0.1, 0.1]
+  )
   loop = {"link": 1, "points": looks._loop(np.random.default_rng(3))}
   other = {
     "table": 3,
@@ -79,6 +81,9 @@ def test_every_part_of_a_look_changes_the_pictures():
     "table_gloss": [1.0, 0.0],
     "arm_rgb": [0.1, 0.8, 0.1],
     "servo_rgb": [0.5] * 3,
+    "box_rgb": [0.9] * 3,
+    "holder_rgb": [0.05] * 3,
+    "lamp": {"at": [0.0, 0.0, 0.02], "radius": 0.004, "rgb": [1.0] * 3},
     "cap_rgb": [1.0, 0.0, 0.0],
     "cup_rgb": [0.1, 0.1, 0.9],
     "liner_rgb": [0.1] * 3,
@@ -93,9 +98,19 @@ def test_every_part_of_a_look_changes_the_pictures():
   assert (shot(one) == base).all()  # no look leaves anything behind
 
 
-def test_a_robot_gets_the_same_student(tmp_path):
-  student = dagger.Student().eval()
-  torch.save({"model": student.state_dict()}, tmp_path / "student.pt")
+def test_it_remembers_the_last_decisions_only():
+  past = torch.zeros(2, 3, 1)
+  for t in range(1, 6):
+    past = dagger.remember(past, torch.tensor([[float(t)], [-float(t)]]))
+  assert past[..., 0].tolist() == [[3, 4, 5], [-3, -4, -5]]
+  assert dagger.remember(torch.zeros(2, 0, 1), torch.ones(2, 1)).shape == (2, 0, 1)
+
+
+@pytest.mark.parametrize("past", [0, 3])
+def test_a_robot_gets_the_same_student(tmp_path, past: int):
+  student = dagger.Student(past).eval()
+  state = {"model": student.state_dict(), "past": past}
+  torch.save(state, tmp_path / "student.pt")
   extra = {"contract.json": ""}
   ts = torch.jit.load(dagger.export(tmp_path / "student.pt"), _extra_files=extra)
   c = json.loads(extra["contract.json"])
@@ -105,9 +120,13 @@ def test_a_robot_gets_the_same_student(tmp_path):
   ]
   from_rest, last = torch.randn(1, 6), torch.tensor([[0.5, -1.0, 9.0, -9.0, 0.0, 2.0]])
   seen = dagger.own_senses({"actor": torch.cat([from_rest, last], dim=-1)})
+  before = torch.randn(1, *c["past"])
   with torch.no_grad():
-    ours = student(*images, seen)
-    theirs = ts(*images, from_rest + torch.tensor(c["rest"]), last)
+    ours, now = student(*images, seen, before)
+    blank, _ = student(*images, seen, torch.zeros_like(before))
+    theirs, after = ts(*images, from_rest + torch.tensor(c["rest"]), last, before)
   torch.testing.assert_close(ours, theirs, atol=1e-5, rtol=1e-4)
+  torch.testing.assert_close(after, dagger.remember(before, now), atol=1e-4, rtol=1e-4)
+  assert torch.equal(ours, blank) == (past == 0)  # what it remembers counts
   assert (c["fps"], c["frames"], c["last_action"]) == (30, 3, True)
   assert [round(3 * s, 6) for s in c["scale"][:5]] == [0.05] * 5

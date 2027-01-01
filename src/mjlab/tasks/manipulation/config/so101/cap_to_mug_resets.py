@@ -1,14 +1,16 @@
 """Start states for the cap-to-mug task: moments all along it, not only from rest.
 
 OmniReset (arXiv 2603.15789) replaces reward shaping by where episodes start: its four
-families, built here from the twin's geometry alone, and the fast port's fifth, moments of a
-script that does the task (metamorphysics/mmp_sgs_uwlab, src/bridge.cu). No policy, no
-person's demonstration, and no action of the script is ever shown to the learner:
+families, built here from the twin's geometry alone, the way home after them, and the fast
+port's own, moments of a script that does the task (metamorphysics/mmp_sgs_uwlab,
+src/bridge.cu). No policy, no person's demonstration, and no action of the script is ever
+shown to the learner:
 
+  home      the cap in the mug, the arm just off it or on its way: only going home is left
   goal      the cap in the gripper, over the mug: 2 cm below the rim to 3 cm above it
-  held      the cap in the gripper, just off the table to 25 cm up
+  held      the cap in the gripper, just off the table to 25 cm up, half near the mug
   near      the cap on the table, the gripper around it, closed on it or open
-  anywhere  a layout as the task draws it, the arm anywhere or at rest
+  anywhere  the cap anywhere, beside the mug or under the arm; the arm anywhere or at rest
   scripted  the script's runs that succeed: over the cap, down, close, carry, let go
 
 A state is proposed (PROPOSE), held still for SETTLE frames, and kept if it stays put
@@ -16,6 +18,10 @@ A state is proposed (PROPOSE), held still for SETTLE frames, and kept if it stay
 scripts/so101_twin/make_starts.py fills a bank of them, UWLab's own StateBuffer.
 start_from_bank then starts every training episode from one, picked by SGS (arXiv
 2610.12465): more often the ones that end in success about half the time.
+
+The cap and the mug go wherever the arm reaches in the front camera's view (CAP_R, MUG_R,
+in_zone), wider than the task's own layouts: on the real arm a missed grasp or drop left the
+cap beside the mug or under the arm, where no episode had started.
 
 A state is a (STATE_DIM,) row, positions relative to the env's origin: everything a reset
 has to put back. Velocities are 0.
@@ -48,8 +54,15 @@ FIELDS = {"joint_pos": 7, "target": 6, "cap": 7, "mug": 7}  # joint_pos: with Ja
 STATE_DIM = sum(FIELDS.values())
 SETTLE = 30  # frames (1 s) a proposal must survive
 
+# Where starts put the cap and the mug: m from the base, where the arm's own reach ends at
+# 0.41 to 0.43; rad from straight ahead; and the x and y (m) that the front camera sees.
+CAP_R, MUG_R, AHEAD = (0.08, 0.42), (0.12, 0.42), math.radians(110.0)
+VIEW = ((-0.30, 0.35), (-0.44, 0.0))
+APART = 0.04  # between their centres, at least: about touching
+
 # How far the cap may move while a proposal settles (m): OmniReset's limits.
 CAP_MOVES = {
+  "home": 0.025,
   "goal": 0.025,
   "held": 0.05,
   "near": 0.01,
@@ -188,8 +201,10 @@ def check(
     "cap stayed": moved["cap"] < CAP_MOVES[family],
     "mug stayed": moved["mug"] < MUG_MOVES,
     "camera clear": m.metric_grip_cam_low(env) == 0,
-    "not yet solved": ~m.solved(env),
+    "not yet solved": ~m.finished(env) if family == "home" else ~m.solved(env),
   }
+  if family == "home":
+    out["in the mug"] = m.solved(env)
   if family in ("goal", "held"):
     out["held"] = fingers.all(-1)
   for pair, depth in deepest_contacts(env).items():
@@ -239,10 +254,27 @@ def _mug_pose(xy: torch.Tensor) -> torch.Tensor:
 
 
 def in_zone(xy: torch.Tensor, r_range: tuple[float, float]) -> torch.Tensor:
-  """Where the task's layouts may put things: that far out, in front, in camera view."""
-  c, r = m.constants(), xy.norm(dim=-1)
-  ahead = torch.atan2(xy[:, 0], -xy[:, 1]).abs() <= c["azimuth"]
-  return (r >= r_range[0]) & (r <= r_range[1]) & ahead & (xy[:, 0] >= c["x_min"])
+  """Where a start may put things: that far out, not behind the arm, in camera view."""
+  x, y, r = xy[..., 0], xy[..., 1], xy.norm(dim=-1)
+  seen = (x >= VIEW[0][0]) & (x <= VIEW[0][1]) & (y >= VIEW[1][0]) & (y <= VIEW[1][1])
+  return (
+    (r >= r_range[0]) & (r <= r_range[1]) & (torch.atan2(x, -y).abs() <= AHEAD) & seen
+  )
+
+
+def _spot(n: int, r_range: tuple[float, float], device) -> torch.Tensor:
+  """A place in the zone for each env, distance and direction uniform."""
+  r = torch.empty(n, 32, device=device).uniform_(*r_range)
+  a = torch.empty(n, 32, device=device).uniform_(-AHEAD, AHEAD)
+  places = torch.stack([r * a.sin(), -r * a.cos()], dim=-1)
+  return m._first_valid(places, in_zone(places, r_range))[0]
+
+
+def _beside(xy: torch.Tensor, lo: float = APART, hi: float = 0.10) -> torch.Tensor:
+  """A place from lo to hi (m) away from each, every distance as likely."""
+  n, dev = len(xy), xy.device
+  r, a = _uniform(n, lo, hi, dev), _uniform(n, -math.pi, math.pi, dev)
+  return xy + torch.stack([r * a.cos(), r * a.sin()], dim=-1)
 
 
 @functools.cache
@@ -345,19 +377,43 @@ def _in_hand(
   return torch.cat([q, target, cap], dim=-1), p, found
 
 
+def propose_home(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
+  """The cap lies in the mug. The hand is open in 1 of 2, from just inside the rim, where it
+  let go, to 10 cm over it; else the arm is on its way, any part of the line from any pose to
+  rest. With poses drawn anywhere instead, none was within 0.6 rad of rest and no episode
+  ever ended there."""
+  c, n, dev = m.constants(), env.num_envs, env.device
+  over = torch.rand(n, device=dev) < 0.5
+  rim = c["mug_h"] - c["cap_h"] / 2 + _uniform(n, -0.02, 0.10, dev)
+  lift = torch.where(over, rim, _uniform(n, 0.0, 0.30, dev))
+  jaw = _uniform(n, _jaw(c["cap_d"] + 0.006), _jaw(0.07), dev)
+  q, p, _, found = arm_poses(env, jaw, _grasp(env, 0.0), lift, MUG_R)
+  rest = env.scene[m.ROBOT].data.default_joint_pos
+  q = rest + torch.where(over, 1.0, _uniform(n, 0.0, 1.0, dev))[:, None] * (q - rest)
+  xy = torch.where(over[:, None], p[:, :2] + _disc(n, 0.025, dev), _spot(n, MUG_R, dev))
+  floor = twin.mug_dims()["floor"] + 0.001
+  centre = _on_table(xy + _disc(n, 0.004, dev), floor + c["cap_h"] / 2)
+  cap = _cap_pose(centre, _cap_quat(n, dev))
+  return torch.cat([q, q[:, :6], cap, _mug_pose(xy)], -1), found & in_zone(xy, MUG_R)
+
+
 def propose_goal(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
   c, n, dev = m.constants(), env.num_envs, env.device
   over = _uniform(n, -0.02, 0.03, dev)  # of the cap's centre, over the rim
   lift = c["mug_h"] - c["cap_h"] / 2 + over
-  hand, p, found = _in_hand(env, lift, c["mug_r"])
+  hand, p, found = _in_hand(env, lift, MUG_R)
   xy = p[:, :2] + _disc(n, 0.025, dev)  # a cap let go that far off still lands inside
-  return torch.cat([hand, _mug_pose(xy)], -1), found & in_zone(xy, c["mug_r"])
+  return torch.cat([hand, _mug_pose(xy)], -1), found & in_zone(xy, MUG_R)
 
 
 def propose_held(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
   n, dev = env.num_envs, env.device
-  hand, _, found = _in_hand(env, _uniform(n, 0.0, 0.25, dev), (0.10, 0.36))
-  return torch.cat([hand, _mug_pose(m.sample_layouts(n, dev, 0.5)[2])], -1), found
+  hand, p, found = _in_hand(env, _uniform(n, 0.0, 0.25, dev), CAP_R)
+  # With the mug anywhere, 4% were within 7 cm of it: a policy learned from `goal` to let
+  # go at once wherever it was, and nothing taught it to carry the cap over first.
+  close = torch.rand(n, 1, device=dev) < 0.5
+  mug = torch.where(close, _beside(p[:, :2], 0.0, 0.15), _spot(n, MUG_R, dev))
+  return torch.cat([hand, _mug_pose(mug)], -1), found & in_zone(mug, MUG_R)
 
 
 def propose_near(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
@@ -365,34 +421,43 @@ def propose_near(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
   and 6 cm beside, no distance rarer than the others. Drawn evenly over that volume, 5% were
   within 1.5 cm, the only ones a policy solved, and it did not learn to pick up from there.
   Spread as the fast port's scripted demonstration spreads its states; OmniReset stays within
-  2 cm of the grasp, closing. The far end leads on to `anywhere`."""
+  2 cm of the grasp, closing. The far end leads on to `anywhere`. In 1 of 3 the mug stands
+  beside the cap."""
   c, n, dev = m.constants(), env.num_envs, env.device
   shut = torch.rand(n, device=dev) < 0.25
   far = _uniform(n, 0.0, 1.0, dev)
   wide = _uniform(n, _jaw(c["cap_d"] + 0.006), _jaw(0.07), dev)
   jaw = torch.where(shut, _jaw(c["cap_d"] + 3e-4), wide)
   lift = torch.where(shut, 0.0, far * _uniform(n, 0.0, 0.12, dev))
-  q, p, _, found = arm_poses(env, jaw, _grasp(env, 0.0), lift, c["cap_r"])
+  q, p, _, found = arm_poses(env, jaw, _grasp(env, 0.0), lift, CAP_R)
   xy = p[:, :2] + torch.where(shut, 0.0, far)[:, None] * _disc(n, 0.06, dev)
-  mug = m.sample_layouts(n, dev, 0.5)[2]
+  close = torch.rand(n, 1, device=dev) < 1 / 3
+  mug = torch.where(close, _beside(xy), _spot(n, MUG_R, dev))
   target = q[:, :6].clone()
   target[shut, 5] = _uniform(n, float(_action(env)._lo[0, 5]), 0.0, dev)[shut]
   cap = _cap_pose(_on_table(xy, c["cap_h"] / 2), _cap_quat(n, dev))
-  ok = found & in_zone(xy, c["cap_r"]) & ((mug - xy).norm(dim=-1) >= c["cap_mug"])
+  ok = found & in_zone(xy, CAP_R) & in_zone(mug, MUG_R)
+  ok &= (mug - xy).norm(dim=-1) >= APART
   return torch.cat([q, target, cap, _mug_pose(mug)], -1), ok
 
 
 def propose_anywhere(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
-  """A layout of the task; the arm at rest in 1 of 4, as every real episode starts."""
+  """The cap anywhere in 1 of 2, beside the mug in 1 of 4 and under the arm in 1 of 4; the
+  arm at rest in 1 of 4, as every real episode starts."""
   c, n, dev = m.constants(), env.num_envs, env.device
   jaw = _uniform(n, *_action_range(env, 5), dev)
   lift = _uniform(n, 0.0, 0.30, dev)
-  q, _, _, found = arm_poses(env, jaw, _grasp(env, 0.0), lift, (0.10, 0.36))
+  q, p, _, found = arm_poses(env, jaw, _grasp(env, 0.0), lift, CAP_R)
   rest = torch.rand(n, device=dev) < 0.25
   q[rest] = env.scene[m.ROBOT].data.default_joint_pos[rest]
-  xy, _, mug, _ = m.sample_layouts(n, dev, 0.5)
+  mug, which = _spot(n, MUG_R, dev), torch.rand(n, 1, device=dev)
+  # Under the arm: on the line from its base to the hand.
+  under = p[:, :2] * _uniform(n, 0.3, 1.0, dev)[:, None] + _disc(n, 0.02, dev)
+  xy = torch.where(which < 0.5, _spot(n, CAP_R, dev), under)
+  xy = torch.where(which > 0.75, _beside(mug), xy)
+  ok = (found | rest) & in_zone(xy, CAP_R) & ((mug - xy).norm(dim=-1) >= APART)
   cap = _cap_pose(_on_table(xy, c["cap_h"] / 2), _cap_quat(n, dev))
-  return torch.cat([q, q[:, :6], cap, _mug_pose(mug)], -1), found | rest
+  return torch.cat([q, q[:, :6], cap, _mug_pose(mug)], -1), ok
 
 
 def _action_range(env: ManagerBasedRlEnv, joint: int) -> tuple[float, float]:
@@ -418,7 +483,7 @@ def play_script(
   shut, wide = _jaw(c["cap_d"] + 3e-4), _jaw(0.06)
   grasp = _grasp(env, 0.0)
   zero = torch.zeros(n, device=dev)
-  posture, p, _, found = arm_poses(env, zero + shut, grasp, zero, c["cap_r"])
+  posture, p, _, found = arm_poses(env, zero + shut, grasp, zero, CAP_R)
   start, free = propose_anywhere(env)
   parts = split(start)
   cap = _cap_pose(_on_table(p[:, :2], c["cap_h"] / 2), _cap_quat(n, dev))
@@ -496,6 +561,7 @@ def propose_scripted(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor
 
 
 PROPOSE: dict[str, Callable[[ManagerBasedRlEnv], tuple[torch.Tensor, torch.Tensor]]] = {
+  "home": propose_home,
   "goal": propose_goal,
   "held": propose_held,
   "near": propose_near,
@@ -559,6 +625,16 @@ def beta_sampling_probs(
   w = (success_rates + eps).pow(a - 1.0) * (1.0 - success_rates + eps).pow(b - 1.0)
   w = w.clamp_min(eps)
   return torch.softmax(torch.log(w + eps) / max(1.0, temperature), dim=0)
+
+
+def part_done(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Success for a run's first stage: a `home` start ends at home, any other as soon as the
+  cap is in the mug. With the whole task asked of all, the way home was learned first, and
+  by then the jaw opened at once in every state (+5, the limit is 2): 300 updates later
+  holding the cap still won 1.5%."""
+  starts = env.event_manager.get_term_cfg("start").func
+  home = starts.bank.tags == starts.bank.tag_names.index("home")
+  return torch.where(home[starts.slots], m.finished(env), m.solved(env))
 
 
 class start_from_bank:

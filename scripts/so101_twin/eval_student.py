@@ -6,7 +6,7 @@
 THE STAGES are the live twin's layouts of seeds 1000 on: the first 100 are the ones every
 policy is scored on (sim-eval, eval_teacher.py). The arm starts at rest: the whole task.
 THE GRADING is eval_teacher.py's. The student drives until the timeout, so `kept` also says
-whether it leaves the cap alone after the drop.
+whether it goes home and stays there.
 --vary: every stage its own bench and look, as in training. Without it, the twin as measured.
 """
 
@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from dagger import Pictures, Student, own_senses, student_env_cfg
+from dagger import Pictures, load_student, own_senses, remember, student_env_cfg
 from eval_teacher import grade, report
 
 from mjlab.asset_zoo.robots.so_arm101 import twin
@@ -61,15 +61,16 @@ def main() -> int:
     cfg.actions["joint_pos"].dead_time_frames = tuple(dead)
   env = ManagerBasedRlEnv(cfg=cfg, device=a.device)
   pictures = Pictures(env, a.workers, a.vary)
-  student = Student().to(a.device).eval()
-  state = torch.load(a.checkpoint, map_location=a.device)
-  student.load_state_dict(state["model"])
+  student, state = load_student(a.checkpoint, a.device)
   new = torch.ones(a.stages, dtype=torch.bool)
+  past = torch.zeros(a.stages, student.past, student.senses, device=a.device)
 
   def policy(obs) -> torch.Tensor:
     pictures.start(new)
     new.zero_()
-    return student(**pictures.wait(), joints=own_senses(obs))
+    act, now = student(**pictures.wait(), joints=own_senses(obs), past=past)
+    past[:] = remember(past, now)
+    return act
 
   rows = grade(RslRlVecEnvWrapper(env), policy, stages, a)
   report(rows, a, task="cap-to-cup student", trained=state["iteration"], vary=a.vary)

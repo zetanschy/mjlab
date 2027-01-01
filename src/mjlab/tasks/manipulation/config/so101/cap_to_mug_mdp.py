@@ -763,6 +763,11 @@ def solved(env: ManagerBasedRlEnv) -> torch.Tensor:
   return cap_in_mug(env) & free & ~mug_tipped(env, 0.95)
 
 
+def finished(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """solved, and the arm back at rest."""
+  return solved(env) & (arm_to_rest(env) < HOME_RAD)
+
+
 def too_fast(env: ManagerBasedRlEnv, limit: float) -> torch.Tensor:
   """A joint moving faster than `limit` rad/s: something broke, no command does that."""
   return (env.scene[ROBOT].data.joint_vel[:, :6].abs() > limit).any(dim=-1)

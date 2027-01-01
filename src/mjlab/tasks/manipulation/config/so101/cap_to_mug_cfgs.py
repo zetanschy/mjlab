@@ -373,13 +373,19 @@ def _variation() -> dict[str, EventTermCfg]:
 
 
 def so101_cap_to_mug_sgs_env_cfg(
-  play: bool = False, num_envs: int = 16384, vary: bool = False, **kwargs
+  play: bool = False,
+  num_envs: int = 16384,
+  vary: bool = False,
+  by_part: bool = False,
+  **kwargs,
 ) -> ManagerBasedRlEnvCfg:
   """The task the way OmniReset (arXiv 2603.15789) and SGS (2610.12465) train one: one
   success reward with SGS's weights and nothing about how to get there, episodes that start
-  all along the task (cap_to_mug_resets), 10 Hz decisions and SGS's point-cloud actor. Going
-  home is not learned: a script is to do it. play starts at rest on the task's own layouts.
-  vary: every env its own arm, weights and surfaces (_variation), for the last stage."""
+  all along the task (cap_to_mug_resets), 10 Hz decisions and SGS's point-cloud actor. It ends
+  with the arm back at rest: on the real arm a script's way home knocked the cup over in 3 of
+  11 wins. play starts at rest on the task's own layouts.
+  vary: every env its own arm, weights and surfaces (_variation), for the last stage.
+  by_part: the way home is learned beside the rest, not before it, for the first stage."""
   cfg = so101_cap_to_mug_points_env_cfg(play=play, num_envs=num_envs, **kwargs)
   # Random play averages at most 6 contacts per env (a shared pool) and peaked at 634 rows in
   # one env, a policy in training at 1062. Less memory than twin.RL_NCONMAX and RL_NJMAX.
@@ -400,7 +406,7 @@ def so101_cap_to_mug_sgs_env_cfg(
   # teacher used to seeing the rest wins 91% instead of 96% where dagger.py cuts it.
   cfg.observations["actor"].terms["actions"].clip = (-2.0, 2.0)
   cfg.decimation *= action.frames
-  cfg.episode_length_s = 10.0
+  cfg.episode_length_s = 15.0
   if not play:
     cfg.events = {
       "servo_friction": cfg.events["servo_friction"],
@@ -437,7 +443,8 @@ def so101_cap_to_mug_sgs_env_cfg(
       func=mdp.joint_vel_l2, weight=-1e-4, params={"asset_cfg": arm}
     ),
   }
-  cfg.terminations["success"] = TerminationTermCfg(func=c2m.solved)
+  done = resets.part_done if by_part and not play else c2m.finished
+  cfg.terminations["success"] = TerminationTermCfg(func=done)
   cfg.terminations["too_fast"] = TerminationTermCfg(  # twice the servo's speed, as SGS
     func=c2m.too_fast, params={"limit": 2 * twin.servo_goal_path()[1]}
   )

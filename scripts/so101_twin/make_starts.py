@@ -40,6 +40,9 @@ BASE_M, WALL_M = (
 )  # the hand from the arm's base, the arm from the wall behind it
 
 
+FOLDING = 0.6
+
+
 def still_env_cfg(n: int):
   """The task's scene and physics with nothing that ends or scores an episode."""
   cfg = cfgs.so101_cap_to_mug_env_cfg(play=True, num_envs=n)
@@ -49,8 +52,8 @@ def still_env_cfg(n: int):
 
 
 class Clearance:
-  """Which arm poses keep off the arm's own base and the wall. The rest pose is exempt:
-  it is folded onto the base."""
+  """Which arm poses keep off the arm's own base and the wall. The rest pose is folded onto
+  the base, so the last FOLDING rad (over the five joints) on the way to it may be close."""
 
   def __init__(self) -> None:
     self.sysid = importlib.import_module("real2sim.mujoco.sysid")
@@ -61,8 +64,8 @@ class Clearance:
     ok = []
     for q in resets.split(states)["joint_pos"][:, :6].cpu().numpy().astype(float):
       _, base, wall = self.sysid._clearance(self.sim, q)
-      at_rest = np.abs(q[:5] - self.rest).max() < 0.05
-      ok.append(at_rest or (base > BASE_M and wall > WALL_M))
+      folding = np.linalg.norm(q[:5] - self.rest) < FOLDING
+      ok.append((folding or base > BASE_M) and wall > WALL_M)
     return torch.tensor(ok, dtype=torch.bool, device=states.device)
 
 
