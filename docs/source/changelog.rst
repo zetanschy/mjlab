@@ -46,7 +46,9 @@ Added
   succeeds at home only if it started with the cap in the mug.
   ``-Sgs-Dr``, for the last, gives every env its own bench: the servos' identified numbers
   +-20%, the gripper's stiffness and damping x0.5 to x2, encoder errors, the weights of the
-  cap and the cup, and the surfaces' friction.
+  cap and the cup, and the surfaces' friction. 20 trials on the real arm added three more:
+  plastic as slippery as 0.08 between the fingers and the cap, a cap whose open end bends in
+  by up to 6 degrees (``twin.cap_spec``'s ``bends``), and an arm that answers up to 5 frames late.
 - ``SimulationCfg.nccdmax``: how many convex collisions to reserve GPU memory for, apart from
   ``nconmax``. With 8 instead of 48, 16384 envs of ``Mjlab-CapToMug-So101-Twin-Sgs`` take
   6.5 GB, and that is now its default.

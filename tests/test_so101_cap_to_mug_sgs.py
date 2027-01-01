@@ -220,3 +220,20 @@ def test_every_env_gets_its_own_bench() -> None:
   env.reset()
   assert torch.equal(m._state(env)["friction_gain"], before)
   env.close()
+
+
+def test_every_env_gets_a_bent_cap_as_if_compiled_alone() -> None:
+  cfg = cfgs.so101_cap_to_mug_sgs_env_cfg(play=True, num_envs=N, vary=True)
+  env = make_env(cfg)
+  mj, model = env.sim.mj_model, env.sim.model
+  geom = mj.geom("cap0/cap0_collision").id
+  names = [mj.mesh(int(i)).name for i in model.geom_dataid[:, geom]]
+  assert len(set(names)) > 3
+  for env_id, name in enumerate(names):
+    bend = cfgs.CAP_BENDS[int(name.rsplit("bent", 1)[1])]
+    alone = twin.cap_spec(name="cap0", bends=(bend,)).compile()
+    g = alone.geom("cap0_collision").id
+    for field in ("geom_pos", "geom_rbound", "geom_aabb"):
+      want = torch.tensor(getattr(alone, field)[g], dtype=torch.float32).flatten()
+      got = getattr(model, field)[env_id, geom].cpu().flatten()
+      assert torch.allclose(got, want, atol=1e-5), (bend, field, got, want)

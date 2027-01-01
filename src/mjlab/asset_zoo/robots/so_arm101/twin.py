@@ -255,10 +255,16 @@ def cap_spec(
   ds: str | None = None,
   name: str = "cap",
   pos=(0.0, 0.0, 0.0),
+  bends: tuple[float, ...] = (),
 ) -> mujoco.MjSpec:
   """One cap as the twin builds it (_add_objects), as a free body at `pos`. Its
-  frame: z up through the cylinder axis, the closed end at z = 0 when standing
-  closed side up; open side up is the same body flipped (layouts / episode_objects)."""
+  frame: z up through the cylinder axis, the open end at z = 0 (closed side up); open
+  side up is the same body flipped (layouts / episode_objects).
+  bends: how far the gripper bends the cap's thin open end in, in degrees. The fingers then
+  meet a cone, which slides out of them toward its closed end. One mesh each, the first in
+  use; cap_to_mug_mdp.vary_cap_bend gives each env one.
+  shortcut: it is bent all the time, however hard the grip; model the wall's stiffness if
+  a policy has to learn to grip softly."""
   t = twin()
   mdl, phys, pert = t.model, physics(substeps), t.model.Perturbation()
   d = scene(ds).cap_dims()
@@ -282,6 +288,17 @@ def cap_spec(
     rgba=mdl.COLORS["cap"],
   )
   mdl._contact(g, phys, "cap", pert)
+  a = np.linspace(0, 2 * np.pi, 48, endpoint=False)
+  r, h = d["diameter"] / 2, d["height"]
+  for i, bend in enumerate(bends):
+    rings = ((r - h * np.tan(np.radians(bend)), 0.0), (r, h))
+    mesh = spec.add_mesh(name=f"{name}_bent{i}")
+    mesh.uservert = np.concatenate(
+      [np.c_[x * np.cos(a), x * np.sin(a), np.full_like(a, z)] for x, z in rings]
+    ).ravel()
+  if bends:
+    g.type, g.meshname = mujoco.mjtGeom.mjGEOM_MESH, f"{name}_bent0"
+    g.pos, g.size = [0, 0, 0], [0, 0, 0]
   b.add_geom(
     name=f"{name}_vis",
     type=mujoco.mjtGeom.mjGEOM_MESH,

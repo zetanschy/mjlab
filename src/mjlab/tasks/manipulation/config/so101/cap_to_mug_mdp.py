@@ -120,7 +120,7 @@ class IntegratedJointPositionActionCfg(BaseActionCfg):
     return IntegratedJointPositionAction(self, env)
 
 
-SENT_FRAMES = 4  # targets kept per env: dead times up to SENT_FRAMES - 1 frames
+SENT_FRAMES = 6  # targets kept per env: dead times up to SENT_FRAMES - 1 frames
 
 
 def frames_back(dead: torch.Tensor, substep: int, decimation: int) -> torch.Tensor:
@@ -242,6 +242,30 @@ def vary_gripper(
   model.actuator_biasprm[:, act, 1] = plain("actuator_biasprm")[act, 1] * kp
   model.actuator_biasprm[:, act, 2] = plain("actuator_biasprm")[act, 2] * kd
   model.dof_damping[:, dof] = plain("dof_damping")[dof] * kd
+
+
+@requires_model_fields(
+  "geom_dataid", "geom_pos", "geom_quat", "geom_rbound", "geom_aabb"
+)
+def vary_cap_bend(env: ManagerBasedRlEnv, env_ids: torch.Tensor | None) -> None:
+  """Startup event: each env one of the cap's bent shapes (twin.cap_spec's `bends`)."""
+  del env_ids  # all of them
+  m, model = env.sim.mj_model, env.sim.model
+  geom = m.geom(f"{CAP}/{CAP}_collision").id
+  ids = [i for i in range(m.nmesh) if m.mesh(i).name.startswith(f"{CAP}/{CAP}_bent")]
+  rows = []
+  for i in ids:  # what the compiler works out for a geom from its mesh
+    v = m.mesh_vert[m.mesh_vertadr[i] :][: m.mesh_vertnum[i]]
+    low, high = v.min(0), v.max(0)
+    box = [(low + high) / 2, (high - low) / 2]
+    reach = [np.linalg.norm(np.maximum(-low, high))]
+    rows.append(np.concatenate([m.mesh_pos[i], m.mesh_quat[i], reach, *box]))
+  pick = torch.randint(len(ids), (env.num_envs,), device=env.device)
+  shape = torch.tensor(np.stack(rows), dtype=torch.float32, device=env.device)[pick]
+  model.geom_dataid[:, geom] = torch.tensor(ids, device=env.device)[pick].int()
+  model.geom_pos[:, geom], model.geom_quat[:, geom] = shape[:, :3], shape[:, 3:7]
+  model.geom_rbound[:, geom] = shape[:, 7]
+  model.geom_aabb[:, geom] = shape[:, 8:].view(-1, 2, 3)
 
 
 # --- state helpers -------------------------------------------------------------------

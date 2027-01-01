@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from functools import partial
 
 from mjlab.asset_zoo.robots.so_arm101 import twin
 from mjlab.envs import ManagerBasedRlEnvCfg
@@ -316,6 +317,17 @@ def so101_cap_to_mug_points_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
 BANK = twin.AGENT101 / "ckpt/starts/red_cup.pt"  # scripts/so101_twin/make_starts.py
 
 
+# What 20 real trials showed (RL_PLAN.md, 2027-01-01): the plastic is far more slippery than
+# the handbook's 0.3-0.4, and the gripper bends the cap's open end in. At about 0.1 and 5 deg
+# an old student loses its first grasp as often as on the arm, with the open side up.
+CAP_FRICTION = (0.08, 0.3)
+CAP_BENDS = (0, 1, 2, 3, 4, 5, 6)  # deg
+# On the arm the gripper overshoots the cap by ~1 cm while it closes, which the twin shows only
+# when the arm answers 4-6 frames late. The identified 0.36 and the camera's 1.4-2.3 do not
+# explain it: why is open, so the policy learns to wait for the arm.
+DEAD_TIME = (0.36, 5.0)  # frames
+
+
 def _variation() -> dict[str, EventTermCfg]:
   """What the real bench may differ by, as OmniReset: the servos' identified numbers +-20%,
   and wider where nothing measured them (the weights, the surfaces' friction, live/dr.py's
@@ -335,14 +347,10 @@ def _variation() -> dict[str, EventTermCfg]:
     body = SceneEntityCfg(name, body_names=(name,))
     return event(dr.pseudo_inertia, alpha_range=alpha, asset_cfg=body)
 
-  def surface(name: str, geoms: str) -> EventTermCfg:
-    return event(
-      dr.geom_friction,
-      ranges=ranges["contact_friction_gain"],
-      operation="scale",
-      shared_random=True,
-      asset_cfg=SceneEntityCfg(name, geom_names=(geoms,)),
-    )
+  def surface(name: str, geoms: str, **how) -> EventTermCfg:
+    how = how or {"ranges": ranges["contact_friction_gain"], "operation": "scale"}
+    asset = SceneEntityCfg(name, geom_names=(geoms,))
+    return event(dr.geom_friction, shared_random=True, asset_cfg=asset, **how)
 
   return {
     "vary_gains": event(
@@ -365,9 +373,23 @@ def _variation() -> dict[str, EventTermCfg]:
     "vary_encoders": event(dr.encoder_bias, bias_range=(-bias, bias), asset_cfg=servos),
     "vary_cap": weight(c2m.CAP, 0.0015, 0.003, twin.scene().cap_dims()["mass"]),
     "vary_cup": weight(c2m.MUG, 0.005, 0.018, twin.mug_dims()["mass"]),
-    "vary_cap_surface": surface(c2m.CAP, "cap0_collision"),
+    "vary_cap_surface": surface(
+      c2m.CAP,
+      "cap0_collision",
+      ranges=CAP_FRICTION,
+      operation="abs",
+      distribution="log_uniform",
+    ),
+    "vary_cap_bend": event(c2m.vary_cap_bend),
     "vary_cup_surface": surface(c2m.MUG, "mug_(floor|wall).*"),
-    "vary_finger_surface": surface(c2m.ROBOT, "(fixed|moving)_finger_.*"),
+    # MuJoCo takes the larger of two surfaces' friction: below all others, so that the cap's
+    # and the cup's count.
+    "vary_finger_surface": surface(
+      c2m.ROBOT,
+      "(fixed|moving)_finger_.*",
+      ranges=(CAP_FRICTION[0],) * 2,
+      operation="abs",
+    ),
     "vary_table_surface": surface(c2m.ROBOT, "table_top"),
   }
 
@@ -425,7 +447,10 @@ def so101_cap_to_mug_sgs_env_cfg(
       ),
     }
   if vary:
+    action.dead_time_frames = DEAD_TIME
     cfg.events.update(_variation())
+    cap = cfg.scene.entities[c2m.CAP]
+    cap.spec_fn = partial(cap.spec_fn, bends=CAP_BENDS)
   arm = SceneEntityCfg(c2m.ROBOT, joint_names=ARM)
   failures = ("mug_tipped", "cap_lost", "too_fast")
   cfg.rewards = {

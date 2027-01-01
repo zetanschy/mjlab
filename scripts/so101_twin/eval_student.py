@@ -56,9 +56,6 @@ def main() -> int:
     "success"
   ]  # the grading decides, and wants to see what comes next
   cfg.episode_length_s = a.timeout + 5.0
-  if a.vary:  # play has the measured one
-    dead = twin.twin().dr.RANGES["dead_time_frames"]
-    cfg.actions["joint_pos"].dead_time_frames = tuple(dead)
   env = ManagerBasedRlEnv(cfg=cfg, device=a.device)
   pictures = Pictures(env, a.workers, a.vary)
   student, state = load_student(a.checkpoint, a.device)
